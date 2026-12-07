@@ -23,6 +23,12 @@
 //            crc32_plain, crc32_scalar / crc32_fast) on a dependent chain, each
 //            key XORed with the previous hash, so a key waits for the hash
 //            before it; ns per key on one chain
+// Key sizes (forms key_bytes in l1, key_bytes_chain in lat; types k2 .. k24):
+// murmur_scalar and crc32_plain on 2, 4, 8, 12, 16 and 24-byte keys, each
+// hashed as HashGroup hashes a packed key of that size: 2/4/8 bytes as one
+// integer (Hash_T<uintN_t>), wider keys through the byte path, 8-byte chunks
+// chained (hashKey(ptr, len, 0)). In lat, each key's first bytes are XORed
+// with the previous hash.
 // Output: CSV on stdout.
 #include "common/runtime/Hash.hpp"
 #include "common/runtime/Types.hpp"
@@ -36,6 +42,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <type_traits>
 #include <unistd.h>
 #include <vector>
 
@@ -76,6 +83,32 @@ class PlainCRC32Hash : public runtime::Hash<PlainCRC32Hash> {
       return ((result2 << 32) | result1) * 0x2545F4914F6CDD1Dull;
    }
    inline uint64_t hashKey(uint64_t k) const { return hashKey(k, 0); }
+   /// CRC32Hash's byte path (8-byte chunks chained through the seed, then a
+   /// 4-byte chunk, then 1-3 bytes XORed in) on the plain per-chunk hash
+   inline uint64_t hashKey(const void* key, int len, uint64_t seed) const {
+      auto data = reinterpret_cast<const uint8_t*>(key);
+      uint64_t s = seed;
+      while (len >= 8) {
+         uint64_t k;
+         std::memcpy(&k, data, sizeof(k));
+         s = hashKey(k, s);
+         data += 8;
+         len -= 8;
+      }
+      if (len >= 4) {
+         uint32_t k;
+         std::memcpy(&k, data, sizeof(k));
+         s = hashKey(k, s);
+         data += 4;
+         len -= 4;
+      }
+      switch (len) {
+      case 3: s ^= ((uint64_t)data[2]) << 16; [[fallthrough]];
+      case 2: s ^= ((uint64_t)data[1]) << 8; [[fallthrough]];
+      case 1: s ^= data[0];
+      }
+      return s;
+   }
 };
 
 template <typename F> double bestNs(F&& body, size_t tuples) {
@@ -238,6 +271,64 @@ template <typename T> void latency() {
    chain<T, CRC32Hash>(kCrcName);
 }
 
+/// one S-byte packed key, hashed as HashGroup::Hash_T hashes it
+template <uint32_t S, typename H> inline hash_t keyHash(const H& h, const char* p) {
+   if constexpr (S == 2 || S == 4 || S == 8) {
+      using U = std::conditional_t<S == 2, uint16_t,
+                                   std::conditional_t<S == 4, uint32_t, uint64_t>>;
+      U k;
+      std::memcpy(&k, p, S);
+      return h.hashKey(uint64_t(k));
+   } else {
+      return h.hashKey(p, int(S), 0);
+   }
+}
+
+template <uint32_t S, typename H> void keyBytes(const char* name) {
+   std::mt19937_64 rng(5);
+   std::vector<char> keys(vecSize * S);
+   for (auto& c : keys) c = char(rng());
+   std::vector<hash_t> out(vecSize);
+   H h;
+   char type[8];
+   std::snprintf(type, sizeof(type), "k%u", S);
+   if (want("l1")) {
+      double ns = bestNs([&] {
+         for (size_t r = 0; r < reps; ++r)
+            for (size_t i = 0; i < vecSize; ++i) out[i] = keyHash<S>(h, keys.data() + i * S);
+      }, reps * vecSize);
+      sink = out[0];
+      row("key_bytes", name, type, "l1", 100, ns);
+   }
+   if (want("lat")) {
+      constexpr uint32_t head = S < 8 ? S : 8; // bytes that depend on the previous hash
+      hash_t prev = 0;
+      double ns = bestNs([&] {
+         for (size_t r = 0; r < reps; ++r)
+            for (size_t i = 0; i < vecSize; ++i) {
+               char k[S];
+               std::memcpy(k, keys.data() + i * S, S);
+               uint64_t x = 0;
+               std::memcpy(&x, k, head);
+               x ^= prev;
+               std::memcpy(k, &x, head);
+               prev = keyHash<S>(h, k);
+            }
+      }, reps * vecSize);
+      sink = prev;
+      row("key_bytes_chain", name, type, "lat", 100, ns);
+   }
+}
+
+template <typename H> void keySizes(const char* name) {
+   keyBytes<2, H>(name);
+   keyBytes<4, H>(name);
+   keyBytes<8, H>(name);
+   keyBytes<12, H>(name);
+   keyBytes<16, H>(name);
+   keyBytes<24, H>(name);
+}
+
 template <typename T> void allForms() {
    if (mode == "lat") return;
    const auto impls = implsOf<T>();
@@ -322,6 +413,8 @@ int main(int argc, char** argv) {
    allForms<Date>();
    latency<int32_t>();
    latency<int64_t>();
+   keySizes<MurMurHash>("murmur_scalar");
+   keySizes<PlainCRC32Hash>("crc32_plain");
 
 #if defined(__AVX512F__) && !(defined(HASH_SIZE) && HASH_SIZE == 32)
    if (mode != "lat") {
