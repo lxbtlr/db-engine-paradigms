@@ -24,11 +24,11 @@
 //            key XORed with the previous hash, so a key waits for the hash
 //            before it; ns per key on one chain
 // Key sizes (forms key_bytes in l1, key_bytes_chain in lat; types k2 .. k24):
-// murmur_scalar and crc32_plain on 2, 4, 8, 12, 16 and 24-byte keys, each
-// hashed as HashGroup hashes a packed key of that size: 2/4/8 bytes as one
-// integer (Hash_T<uintN_t>), wider keys through the byte path, 8-byte chunks
-// chained (hashKey(ptr, len, 0)). In lat, each key's first bytes are XORed
-// with the previous hash.
+// murmur_scalar and crc32_plain on every even key size from 2 to 24 bytes,
+// each hashed as HashGroup hashes a packed key of that size: 2/4/8 bytes as
+// one integer (Hash_T<uintN_t>), any other size through the byte path, 8-byte
+// chunks chained (hashKey(ptr, len, 0)). In lat, each key's first bytes are
+// XORed with the previous hash.
 // Output: CSV on stdout.
 #include "common/runtime/Hash.hpp"
 #include "common/runtime/Types.hpp"
@@ -44,6 +44,7 @@
 #include <string>
 #include <type_traits>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 using namespace vectorwise;
@@ -320,13 +321,14 @@ template <uint32_t S, typename H> void keyBytes(const char* name) {
    }
 }
 
+template <typename H, uint32_t... S>
+void keySizes(const char* name, std::integer_sequence<uint32_t, S...>) {
+   (keyBytes<2 * (S + 1), H>(name), ...);
+}
+
+/// 2, 4, ..., 24 bytes
 template <typename H> void keySizes(const char* name) {
-   keyBytes<2, H>(name);
-   keyBytes<4, H>(name);
-   keyBytes<8, H>(name);
-   keyBytes<12, H>(name);
-   keyBytes<16, H>(name);
-   keyBytes<24, H>(name);
+   keySizes<H>(name, std::make_integer_sequence<uint32_t, 12>{});
 }
 
 template <typename T> void allForms() {
