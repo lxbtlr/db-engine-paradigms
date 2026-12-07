@@ -10,13 +10,19 @@
 //                   AVX-512 + VPCLMULQDQ targets)
 // crc32_scalar is named crc32_fast when built with VW_CRC32_FAST (one crc32
 // per key with a fixed seed).
+//   crc32_plain   : CRC32Hash's default formula (two crc32 per key), whatever
+//                   VW_CRC32_FAST says, so one binary has plain and fast
 //   hash4_old     : the pre-existing hash4 / hash4_sel(ASM) kernels (int32
 //                   only; SIMDhash=1 path; zero-extends keys)
 // All impls are compiled into one binary regardless of the CMake options.
 //
-// Usage: run_hashbench [-v vecSize] [-m l1|stream|all] [-r reps] [-d density%]
+// Usage: run_hashbench [-v vecSize] [-m l1|stream|lat|all] [-r reps] [-d density%]
 //   l1     : one vecSize-long vector hashed reps times (cache resident)
 //   stream : a 64 MiB column hashed vector by vector
+//   lat    : latency, form hash_chain: the scalar hashes (murmur_scalar,
+//            crc32_plain, crc32_scalar / crc32_fast) on a dependent chain, each
+//            key XORed with the previous hash, so a key waits for the hash
+//            before it; ns per key on one chain
 // Output: CSV on stdout.
 #include "common/runtime/Hash.hpp"
 #include "common/runtime/Types.hpp"
@@ -57,6 +63,20 @@ template <> const char* tname<uint16_t>() { return "u16_key"; }
 template <> const char* tname<uint64_t>() { return "u64_key"; }
 
 bool want(const char* m) { return mode == "all" || mode == m; }
+
+/// CRC32Hash::hashKey without VW_CRC32_FAST: two independent crc32, then
+/// shift/or and one multiply (include/common/runtime/Hash.hpp)
+class PlainCRC32Hash : public runtime::Hash<PlainCRC32Hash> {
+ public:
+   template <class T>
+   inline auto hashKey(T k, hash_t seed) const ->
+       typename std::enable_if<IS_INT_LE(64, T), hash_t>::type {
+      uint64_t result1 = _mm_crc32_u64(seed, k);
+      uint64_t result2 = _mm_crc32_u64(0x04c11db7, k);
+      return ((result2 << 32) | result1) * 0x2545F4914F6CDD1Dull;
+   }
+   inline uint64_t hashKey(uint64_t k) const { return hashKey(k, 0); }
+};
 
 template <typename F> double bestNs(F&& body, size_t tuples) {
    double best = 1e300;
@@ -174,7 +194,11 @@ template <typename T> std::vector<Forms> implsOf() {
        {kCrcName, (F2)&primitives::hash<T, CRC32Hash>,
         (F2)&primitives::rehash<T, CRC32Hash>,
         (F3)&primitives::hash_sel<T, CRC32Hash>,
-        (F3)&primitives::rehash_sel<T, CRC32Hash>}};
+        (F3)&primitives::rehash_sel<T, CRC32Hash>},
+       {"crc32_plain", (F2)&primitives::hash<T, PlainCRC32Hash>,
+        (F2)&primitives::rehash<T, PlainCRC32Hash>,
+        (F3)&primitives::hash_sel<T, PlainCRC32Hash>,
+        (F3)&primitives::rehash_sel<T, PlainCRC32Hash>}};
 #ifdef VW_HAVE_SIMD_HASH
    f.push_back(VW_MURMUR_FORMS("murmur_avx512", simd_hash::avx512));
 #endif
@@ -192,7 +216,30 @@ template <typename T> std::vector<Forms> implsOf() {
    return f;
 }
 
+/// latency: h = Op()(key_i ^ h, seed), one dependent chain over a cache
+/// resident key vector, with the primitives' constant seed
+template <typename T, typename Op> void chain(const char* name) {
+   std::mt19937_64 rng(4);
+   std::vector<T> keys(vecSize);
+   for (auto& x : keys) x = T(int32_t(rng()));
+   hash_t h = 0;
+   double ns = bestNs([&] {
+      for (size_t r = 0; r < reps; ++r)
+         for (size_t i = 0; i < vecSize; ++i) h = Op()(T(keys[i] ^ T(h)), primitives::seed);
+   }, reps * vecSize);
+   sink = h;
+   row("hash_chain", name, tname<T>(), "lat", 100, ns);
+}
+
+template <typename T> void latency() {
+   if (!want("lat")) return;
+   chain<T, MurMurHash>("murmur_scalar");
+   chain<T, PlainCRC32Hash>("crc32_plain");
+   chain<T, CRC32Hash>(kCrcName);
+}
+
 template <typename T> void allForms() {
+   if (mode == "lat") return;
    const auto impls = implsOf<T>();
    std::vector<ImplF2> h, rh;
    std::vector<ImplF3> hs, rhs;
@@ -210,6 +257,7 @@ template <typename T> void allForms() {
 
 /// HashGroup packed keys: hashes[i] = hashFn.hashKey(key_i)
 template <typename T> void packedKeys() {
+   if (mode == "lat") return;
    std::mt19937_64 rng(3);
    std::vector<T> keys(vecSize);
    for (auto& x : keys) x = T(rng());
@@ -260,7 +308,7 @@ int main(int argc, char** argv) {
       case 'd': density = std::atoi(optarg); break;
       default:
          std::fprintf(stderr,
-                      "usage: %s [-v vec] [-m l1|stream|all] [-r reps] [-d density]\n",
+                      "usage: %s [-v vec] [-m l1|stream|lat|all] [-r reps] [-d density]\n",
                       argv[0]);
          return 1;
       }
@@ -272,8 +320,11 @@ int main(int argc, char** argv) {
    allForms<int32_t>();
    allForms<int64_t>();
    allForms<Date>();
+   latency<int32_t>();
+   latency<int64_t>();
 
 #if defined(__AVX512F__) && !(defined(HASH_SIZE) && HASH_SIZE == 32)
+   if (mode != "lat") {
    // pre-existing int32 SIMD kernels (SIMDhash=1)
    benchDense<int32_t>("hash", {{"hash4_old", hash4_int32_t_col}});
    benchDense<int32_t>("rehash", {{"hash4_old", rehash4_int32_t_col}});
@@ -281,6 +332,7 @@ int main(int argc, char** argv) {
    benchSel<int32_t>("hash_sel", {{"hash4_old", hash4_sel_int32_t_col}});
    benchSel<int32_t>("rehash_sel", {{"hash4_old", rehash4_sel_int32_t_col}});
 #endif
+   }
 #endif
 
    packedKeys<uint16_t>(); // Q1: two Char<1> keys
