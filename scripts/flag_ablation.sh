@@ -466,11 +466,11 @@ register_build() {
   shim=$(mktemp -d)
   ln -s "$(command -v "$cxx" || echo "$cxx")" "$shim/c++"
   { echo "cmake $*"
-    echo "commit: $(git -C "$ROOT" rev-parse HEAD)"
+    echo "commit: $(git -C "${SRC:-$ROOT}" rev-parse HEAD)"
     echo "built: $(date -Is) on $(hostname -s)"; } > "$d/buildcmds.txt"
   if be=$(PATH="$shim:$PATH" CORPUS_SCRATCH=${SLURM_TMPDIR:-/tmp} python3 "$reg" \
         --binary "$b/$RUNNER" --buildcmds "$d/buildcmds.txt" --config "$name" \
-        --repo "$ROOT" 2> "$d/register.err") && [[ $be =~ ^[0-9]+$ ]]; then
+        --repo "${SRC:-$ROOT}" 2> "$d/register.err") && [[ $be =~ ^[0-9]+$ ]]; then
     echo "$be" > "$d/build_event_id.txt"
     log "$tag registered: build_event $be ($name, $(basename "$cxx"))"
   else
@@ -512,6 +512,10 @@ config_flags() {
     # no option flags at all: every VW option at its CMakeLists.txt default
     # (all OFF: MurMur hash, no SIMD selection); AUTOVEC still applies (build_flags)
     cmake_defaults)      ;;
+    # the repository as Kersten et al. left it (KERSTEN_REF, built from its
+    # own worktree, see kersten_src), with its AUTOVECTORIZE off / on
+    kersten)             echo "-DAUTOVECTORIZE=OFF" ;;
+    kersten_autovec)     echo "-DAUTOVECTORIZE=ON" ;;
     # parity ladder: cmake_defaults plus only the options that give VW what
     # Hyper's plans already have (PAPER_NARRATIVE.md, thrust 1), one per step.
     # Since 2026-11-09 the ladder hashes with MurmurHash (user: Tectorwise
@@ -685,6 +689,30 @@ build_flags() { local f; f=$(config_flags "$1") || return; echo "-DAUTOVECTORIZE
 # its configs from these so both scripts share one definition
 if [ -n "${PRINT_FLAGS:-}" ]; then build_flags "$PRINT_FLAGS"; exit $?; fi
 bdir() { echo "$ROOT/build_flags/$BENCH_HOST/$1_$2$AV_SUFFIX"; }
+# kersten / kersten_autovec build KERSTEN_REF (origin/baseline: the original
+# Typer / Tectorwise, ported to these machines) from a worktree, as
+# vtune_q1.sh builds its baseline. That CMakeLists.txt knows none of the VW_*
+# options; it gets the -march of this host's preset in the current
+# CMakeLists.txt (its own presets lose TARGET_ARCH to the cache default), and
+# front-end-only flags it needs with current GCC (vtune_q1.sh, BASE_CXX).
+KERSTEN_REF=${KERSTEN_REF:-origin/baseline}
+KERSTEN_CXX="-include cstdint -Wno-changes-meaning"
+is_kersten() { case "$1" in kersten|kersten_autovec) return 0 ;; esac; return 1; }
+kersten_arch() {
+  case "$MACHINE" in manchego) echo sapphirerapids ;; burrata) echo neoverse-n1 ;; kafir) echo skylake-x ;; *) echo native ;; esac
+}
+kersten_src() {
+  local wt
+  wt="$ROOT/../kersten_base_$(git -C "$ROOT" rev-parse --short "$KERSTEN_REF" 2> /dev/null || echo none)_$BENCH_HOST"
+  if [ ! -d "$wt" ]; then
+    git -C "$ROOT" worktree add --detach "$wt" "$KERSTEN_REF" > "$OUT/kersten_worktree.log" 2>&1 || return 1
+  fi
+  # the header-only submodule, from this checkout (as vtune_q1.sh)
+  if [ -d "$ROOT/3rdparty/simde/simde" ]; then
+    rm -rf "$wt/3rdparty/simde" && ln -s "$ROOT/3rdparty/simde" "$wt/3rdparty/simde"
+  fi
+  echo "$wt"
+}
 # reject unknown config names before building (exit inside $(config_flags)
 # only leaves the subshell)
 for cfg in $CONFIGS; do (config_flags "$cfg") > /dev/null || { rm -rf "$OUT"; exit 2; }; done
@@ -728,10 +756,19 @@ for comp in $COMPILERS; do
   for cfg in $CONFIGS; do
     tag="${comp}_${cfg}$RUN_SUFFIX"; B=$(bdir "$comp" "$cfg"); D="$OUT/$tag"; mkdir -p "$D"
     log "===== $tag ====="
+    SRC=$ROOT
+    if is_kersten "$cfg"; then
+      SRC=$(kersten_src) || { fail "$tag: worktree for $KERSTEN_REF (see $OUT/kersten_worktree.log)"; continue; }
+      # shellcheck disable=SC2207
+      cmake_args=(-S "$SRC" -B "$B" -DCMAKE_BUILD_TYPE=Release -DCOMPILER="$comp"
+        -DTARGET_MACHINE="$MACHINE" -DTARGET_ARCH="$(kersten_arch)" -DDATADIR="$DATADIR"
+        -DCMAKE_CXX_FLAGS="$KERSTEN_CXX" $(build_flags "$cfg"))
+    else
     # shellcheck disable=SC2207
     cmake_args=(-S "$ROOT" -B "$B" -DCMAKE_BUILD_TYPE=Release -DCOMPILER="$comp"
       -DTARGET_MACHINE="$MACHINE" -DTARGET_ARCH= -DDATADIR="$DATADIR"
       $(build_flags "$cfg") $VW_FLAGS_D)
+    fi
     if [ "$SKIP_BUILD" != 1 ]; then
       if ! cmake "${cmake_args[@]}" > "$D/cmake.log" 2>&1; then
         fail "$tag cmake (see $D/cmake.log)"; excerpt "$D/cmake.log"; continue
