@@ -470,7 +470,7 @@ register_build() {
     echo "built: $(date -Is) on $(hostname -s)"; } > "$d/buildcmds.txt"
   if be=$(PATH="$shim:$PATH" CORPUS_SCRATCH=${SLURM_TMPDIR:-/tmp} python3 "$reg" \
         --binary "$b/$RUNNER" --buildcmds "$d/buildcmds.txt" --config "$name" \
-        --repo "${SRC:-$ROOT}" 2> "$d/register.err") && [[ $be =~ ^[0-9]+$ ]]; then
+        --repo "${SRC:-$ROOT}" ${KERSTEN_DIRTY:+--allow-dirty} 2> "$d/register.err") && [[ $be =~ ^[0-9]+$ ]]; then
     echo "$be" > "$d/build_event_id.txt"
     log "$tag registered: build_event $be ($name, $(basename "$cxx"))"
   else
@@ -694,7 +694,11 @@ bdir() { echo "$ROOT/build_flags/$BENCH_HOST/$1_$2$AV_SUFFIX"; }
 # vtune_q1.sh builds its baseline. That CMakeLists.txt knows none of the VW_*
 # options; it gets the -march of this host's preset in the current
 # CMakeLists.txt (its own presets lose TARGET_ARCH to the cache default), and
-# front-end-only flags it needs with current GCC (vtune_q1.sh, BASE_CXX).
+# front-end-only flags it needs with current GCC (vtune_q1.sh, BASE_CXX) and
+# clang (src/test/common/Mmap.cpp narrows size_t in an initializer list, an
+# error by default). Its simde submodule is a link to this checkout's, so the
+# worktree is dirty: register_build records it with --allow-dirty (the diff
+# hash goes with the commit).
 KERSTEN_REF=${KERSTEN_REF:-origin/baseline}
 KERSTEN_CXX="-include cstdint -Wno-changes-meaning"
 is_kersten() { case "$1" in kersten|kersten_autovec) return 0 ;; esac; return 1; }
@@ -756,13 +760,14 @@ for comp in $COMPILERS; do
   for cfg in $CONFIGS; do
     tag="${comp}_${cfg}$RUN_SUFFIX"; B=$(bdir "$comp" "$cfg"); D="$OUT/$tag"; mkdir -p "$D"
     log "===== $tag ====="
-    SRC=$ROOT
+    SRC=$ROOT KERSTEN_DIRTY=
     if is_kersten "$cfg"; then
       SRC=$(kersten_src) || { fail "$tag: worktree for $KERSTEN_REF (see $OUT/kersten_worktree.log)"; continue; }
       # shellcheck disable=SC2207
       cmake_args=(-S "$SRC" -B "$B" -DCMAKE_BUILD_TYPE=Release -DCOMPILER="$comp"
         -DTARGET_MACHINE="$MACHINE" -DTARGET_ARCH="$(kersten_arch)" -DDATADIR="$DATADIR"
-        -DCMAKE_CXX_FLAGS="$KERSTEN_CXX" $(build_flags "$cfg"))
+        -DCMAKE_CXX_FLAGS="$KERSTEN_CXX$([ "$comp" = clang ] && echo ' -Wno-c++11-narrowing')" $(build_flags "$cfg"))
+      KERSTEN_DIRTY=1
     else
     # shellcheck disable=SC2207
     cmake_args=(-S "$ROOT" -B "$B" -DCMAKE_BUILD_TYPE=Release -DCOMPILER="$comp"
