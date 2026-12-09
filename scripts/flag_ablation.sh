@@ -637,6 +637,12 @@ config_flags() {
     hash_crc32)          echo "$(config_flags "$HASH_BASE") -DVW_USE_CRC32=ON" ;;
     hash_crc32_fast)     echo "$(config_flags "$HASH_BASE") -DVW_USE_CRC32=ON -DVW_CRC32_FAST=ON" ;;
     hash_crc32_vpclmul)  echo "$(config_flags "$HASH_BASE") -DVW_USE_CRC32=ON -DVW_CRC32_FAST=ON -DVW_CRC32_VPCLMUL=ON" ;;
+    # VPCLMULQDQ CRC32 by itself (hash_crc32_vpclmul also has VW_CRC32_FAST)
+    hash_crc32_vpclmul_only) echo "$(config_flags "$HASH_BASE") -DVW_USE_CRC32=ON -DVW_CRC32_VPCLMUL=ON" ;;
+    # the other SIMD Murmur tiers: AVX2 on an AVX-512 target, and NEON where
+    # VW_SIMD_HASH_NEON=auto turns it off (ARMv8.2-A, burrata)
+    hash_simd256)        echo "$(config_flags hash_simd) -DVW_SIMD_HASH_WIDTH=256" ;;
+    hash_simd_neon)      echo "$(config_flags hash_simd) -DVW_SIMD_HASH_NEON=ON" ;;
     # Q1 hash study: scalar MurmurHash, its SIMD tier (dubliner: always AVX2),
     # the AVX2 tier forced, CRC32 fast, CRC32 VPCLMUL
     q1s_murmur)          echo "$Q1S" ;;
@@ -731,7 +737,10 @@ for cfg in $CONFIGS; do
     # VW_SIMD_HASH has AVX-512, AVX2 and NEON tiers
     hash_simd|base_simdhash|q1s_simdhash|q1s_simdhash256)
                         cpu_has avx2 || cpu_has asimd || { log "skipping $cfg: no AVX2 or NEON on this CPU"; continue; } ;;
-    hash_crc32_vpclmul|q1s_vpclmul) cpu_has vpclmulqdq && cpu_has avx512vl && cpu_has avx512bw && cpu_has avx512dq ||
+    # without AVX-512 / NEON these would duplicate hash_simd / hash_murmur
+    hash_simd256)       cpu_has avx512f || { log "skipping $cfg: no AVX-512F on this CPU"; continue; } ;;
+    hash_simd_neon)     cpu_has asimd || { log "skipping $cfg: no NEON on this CPU"; continue; } ;;
+    hash_crc32_vpclmul|hash_crc32_vpclmul_only|q1s_vpclmul) cpu_has vpclmulqdq && cpu_has avx512vl && cpu_has avx512bw && cpu_has avx512dq ||
                         { log "skipping $cfg: no VPCLMULQDQ + AVX-512 on this CPU"; continue; } ;;
     join_simd) cpu_has avx512f || { log "skipping join_simd: no AVX-512F on this CPU"; continue; } ;;
   esac
