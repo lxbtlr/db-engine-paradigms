@@ -17,7 +17,7 @@
 #   CONFIG     required; one name from flag_ablation.sh's join_valid group
 #              (any flag_ablation.sh config with BENCH=ssb)
 #   BENCH      tpch      tpch or ssb (run_ssb, SSB.* tests, _ssb names)
-#   COMPILER   gcc       gcc or clang
+#   COMPILER   gcc       gcc, clang or icx
 #   AUTOVEC    OFF       ON = build with -DAUTOVECTORIZE=ON
 #   QUERIES, REPS, ROUNDS, SETTLE, TEST_THREADS, TIMEOUT, ENGINE, THREADS,
 #   VECTOR_SIZE, SF, PIN, CPU, SIMDhash, SIMDjoin, SIMDsel, SIMDproj, VW_FLAGS,
@@ -35,7 +35,7 @@ BENCH=${BENCH:-tpch}
 die() { echo "single_build: $*" >&2; exit 2; }
 [ -n "$CONFIG" ] || die "CONFIG is required"
 case "$CONFIG" in *[[:space:]]*) die "CONFIG takes one config, got '$CONFIG'" ;; esac
-case "$COMPILER" in gcc|clang) ;; *) die "COMPILER must be gcc or clang, got '$COMPILER'" ;; esac
+case "$COMPILER" in gcc|clang|icx) ;; *) die "COMPILER must be gcc, clang or icx, got '$COMPILER'" ;; esac
 case "$AUTOVEC" in ON|OFF) ;; *) die "AUTOVEC must be ON or OFF, got '$AUTOVEC'" ;; esac
 case "$BENCH" in tpch|ssb) ;; *) die "BENCH must be tpch or ssb, got '$BENCH'" ;; esac
 # a registered build has passed every test of its benchmark

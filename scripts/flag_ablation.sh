@@ -118,7 +118,7 @@
 #                (compiler,config,round,query,metric,value: IPC, LLC-misses, ...)
 #
 # Environment (all optional):
-#   COMPILERS  "gcc clang"
+#   COMPILERS  "gcc clang"  (also icx: Intel oneAPI icpx from CMake ICX_ROOT)
 #   CONFIGS    all 8 flag configs + the 5 hash configs (see config_flags);
 #              e.g. CONFIGS="$(echo hash_{murmur,simd,crc32,crc32_fast,crc32_vpclmul})"
 #   HASH_BASE  default   flag config the hash configs build on (e.g. tuned,
