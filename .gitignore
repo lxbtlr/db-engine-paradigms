@@ -60,3 +60,8 @@ scripts/
 
 # offline machine registration notes (not tracked)
 OFFLINE_MACHINE_REGISTRATION.md
+
+# numa_parity_job.sh build and results trees (regenerated per run); untracked
+# they make register-build see a dirty worktree
+build_flags/
+results/
