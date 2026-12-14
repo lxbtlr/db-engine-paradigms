@@ -82,7 +82,8 @@ Scan::Scan(Shared& s, size_t n, size_t v)
    size_t myId = runtime::this_worker->worker_id;
    size_t rank = 0;
 #ifdef THREAD_PIN_PACKED
-   rank = myId % runtime::THREADS_PER_REGION;
+   rank = myId / runtime::PHYSICAL_CORES * runtime::CORES_PER_REGION +
+          myId % runtime::PHYSICAL_CORES % runtime::CORES_PER_REGION;
 #else
    rank = myId / runtime::NUM_NUMA_REGIONS;
 #endif

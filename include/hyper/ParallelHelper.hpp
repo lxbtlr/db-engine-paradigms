@@ -224,7 +224,8 @@ class NumaCursor {
       size_t slot =
           static_cast<size_t>(tbb::this_task_arena::current_thread_index());
 #ifdef THREAD_PIN_PACKED
-      rank = slot % runtime::THREADS_PER_REGION;
+      rank = slot / runtime::PHYSICAL_CORES * runtime::CORES_PER_REGION +
+             slot % runtime::PHYSICAL_CORES % runtime::CORES_PER_REGION;
 #else
       rank = slot / runtime::NUM_NUMA_REGIONS;
 #endif

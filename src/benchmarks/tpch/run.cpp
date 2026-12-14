@@ -339,23 +339,34 @@ int main(int argc, char* argv[]) {
 #endif
 
 #ifdef NUMA_SHARD
-    size_t maxThreads = *std::max_element(threadCounts.begin(), threadCounts.end());
-    size_t nActive = runtime::activeRegions(maxThreads);
     const char* shardTables[] = {"lineitem", "orders", "customer",
                                  "supplier", "part", "partsupp",
                                  "nation", "region"};
-    for (auto& name : shardTables) {
-       if (!tpch.hasRelation(name)) continue;
-       runtime::numaShardRelation(tpch[name], nActive);
-       fprintf(stderr, "NUMA sharding: %s sharded across %zu of %zu regions\n",
-               name, nActive, runtime::NUM_NUMA_REGIONS);
-       for (size_t r = 0; r < runtime::NUM_NUMA_REGIONS; ++r) {
-          auto& s = tpch[name].numaShards[r];
-          if (s.tupleEnd > s.tupleBegin)
-             fprintf(stderr, "  shard %zu: tuples [%zu, %zu)\n",
-                     r, s.tupleBegin, s.tupleEnd);
+    // Shard every table over the regions nrThreads threads occupy, from the
+    // imported columns (still mapped), so each thread count of a -t list
+    // gets its own placement without reloading the data. Returns whether the
+    // shards changed.
+    size_t shardedRegions = 0;
+    auto shardFor = [&](size_t nrThreads) {
+       size_t nActive = runtime::activeRegions(nrThreads);
+       if (nActive == shardedRegions) return false;
+       for (auto& name : shardTables) {
+          if (!tpch.hasRelation(name)) continue;
+          if (shardedRegions) runtime::numaFreeShards(tpch[name]);
+          runtime::numaShardRelation(tpch[name], nActive);
+          fprintf(stderr, "NUMA sharding: %s sharded across %zu of %zu regions\n",
+                  name, nActive, runtime::NUM_NUMA_REGIONS);
+          for (size_t r = 0; r < runtime::NUM_NUMA_REGIONS; ++r) {
+             auto& s = tpch[name].numaShards[r];
+             if (s.tupleEnd > s.tupleBegin)
+                fprintf(stderr, "  shard %zu: tuples [%zu, %zu)\n",
+                        r, s.tupleBegin, s.tupleEnd);
+          }
        }
-    }
+       shardedRegions = nActive;
+       return true;
+    };
+    shardFor(threadCounts.front());
 #endif
 
 #ifdef WARM_PAGES
@@ -490,6 +501,12 @@ int main(int argc, char* argv[]) {
    for (size_t nrThreads : threadCounts) {
     fprintf(stderr, "--- threads: %zu ---\n", nrThreads);
     writeHeader = true;
+#ifdef NUMA_SHARD
+    if (shardFor(nrThreads) && settleSeconds > 0) {
+        fprintf(stderr, "Settling for %d seconds...\n", settleSeconds);
+        std::this_thread::sleep_for(std::chrono::seconds(settleSeconds));
+    }
+#endif
 
     // --- VW queries first (no TBB thread pool interference) ---
    if (q.count("1v")) {
