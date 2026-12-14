@@ -704,9 +704,21 @@ bdir() { echo "$ROOT/build_flags/$BENCH_HOST/$1_$2$AV_SUFFIX"; }
 # clang (src/test/common/Mmap.cpp narrows size_t in an initializer list, an
 # error by default). Its simde submodule is a link to this checkout's, so the
 # worktree is dirty: register_build records it with --allow-dirty (the diff
-# hash goes with the commit).
+# hash goes with the commit). Of VW_FLAGS it gets only the options its
+# CMakeLists.txt also knows (KERSTEN_OPTS); the others are logged and dropped.
 KERSTEN_REF=${KERSTEN_REF:-origin/baseline}
 KERSTEN_CXX="-include cstdint -Wno-changes-meaning"
+KERSTEN_OPTS="THREAD_PIN_PACKED HUGE_2MB_MALLOC_HUGE"
+# VW_FLAGS options in KERSTEN_OPTS as -D flags (KEEP=0: the dropped ones)
+kersten_vw_flags() {
+  local kv in
+  for kv in $VW_FLAGS; do
+    case " $KERSTEN_OPTS " in *" ${kv%%=*} "*) in=1 ;; *) in=0 ;; esac
+    if [ "${KEEP:-1}" = 1 ]; then [ $in = 1 ] && echo "-D$kv"
+    else [ $in = 0 ] && echo "$kv"; fi
+  done
+  return 0
+}
 is_kersten() { case "$1" in kersten|kersten_autovec) return 0 ;; esac; return 1; }
 kersten_arch() {
   case "$MACHINE" in manchego) echo sapphirerapids ;; burrata) echo neoverse-n1 ;; kafir) echo skylake-x ;; *) echo native ;; esac
@@ -775,7 +787,10 @@ for comp in $COMPILERS; do
       # shellcheck disable=SC2207
       cmake_args=(-S "$SRC" -B "$B" -DCMAKE_BUILD_TYPE=Release -DCOMPILER="$comp"
         -DTARGET_MACHINE="$MACHINE" -DTARGET_ARCH="$(kersten_arch)" -DDATADIR="$DATADIR"
-        -DCMAKE_CXX_FLAGS="$KERSTEN_CXX$([ "$comp" = clang ] && echo ' -Wno-c++11-narrowing')" $(build_flags "$cfg"))
+        -DCMAKE_CXX_FLAGS="$KERSTEN_CXX$([ "$comp" = clang ] && echo ' -Wno-c++11-narrowing')" $(build_flags "$cfg")
+        $(kersten_vw_flags))
+      dropped=$(KEEP=0 kersten_vw_flags | tr '\n' ' ')
+      [ -n "$dropped" ] && log "$tag: VW_FLAGS not applied to $KERSTEN_REF: $dropped"
       KERSTEN_DIRTY=1
     else
     # shellcheck disable=SC2207
