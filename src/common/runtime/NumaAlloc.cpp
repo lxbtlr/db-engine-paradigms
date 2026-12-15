@@ -88,8 +88,14 @@ struct RegionPool {
             std::memcpy(static_cast<char*>(item.dst) + item.off,
                         static_cast<const char*>(item.src) + item.off,
                         item.len);
-         if (doneCount.fetch_add(1, std::memory_order_acq_rel) + 1 == nWorkers)
+         if (doneCount.fetch_add(1, std::memory_order_acq_rel) + 1 ==
+             nWorkers) {
+            // under mu: dispatch() is then either before its predicate check
+            // (and sees the count) or already waiting (and gets the notify);
+            // without it the notify could land in between and be lost
+            std::lock_guard<std::mutex> lk(mu);
             cv_done.notify_one();
+         }
       }
    }
 
