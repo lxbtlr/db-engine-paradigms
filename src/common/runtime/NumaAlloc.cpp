@@ -178,7 +178,8 @@ void numaFreeReplicas(Relation& rel) {
 #endif // NUMA_ALLOC
 
 #ifdef NUMA_SHARD
-void numaShardRelation(Relation& rel, size_t nActiveRegions) {
+void numaShardRelation(Relation& rel, size_t nActiveRegions,
+                       const std::unordered_set<std::string>* copyOnly) {
    constexpr size_t N = NUM_NUMA_REGIONS;
    size_t A = std::min(nActiveRegions, N);
    if (A == 0) A = N;
@@ -208,7 +209,7 @@ void numaShardRelation(Relation& rel, size_t nActiveRegions) {
    threads.reserve(A);
 
    for (size_t r = 0; r < A; ++r) {
-      threads.emplace_back([&rel, r, workersPerRegion]() {
+      threads.emplace_back([&rel, r, workersPerRegion, copyOnly]() {
          auto& shard = rel.numaShards[r];
          size_t shardTuples = shard.tupleEnd - shard.tupleBegin;
          if (shardTuples == 0) return;
@@ -221,13 +222,20 @@ void numaShardRelation(Relation& rel, size_t nActiveRegions) {
             auto& attr = kv.second;
             size_t elemSize = attr.type->rt_size();
             size_t bytes = shardTuples * elemSize;
+            const char* src =
+                static_cast<const char*>(attr.data()) +
+                shard.tupleBegin * elemSize;
+            if (copyOnly && !copyOnly->count(attrName)) {
+               // lean-loading: not read by the selected queries, so no copy;
+               // the shard reads the original mapping (not in mmaps: never
+               // unmapped by numaFreeShards)
+               shard.columns[attrName] = const_cast<char*>(src);
+               continue;
+            }
 
             void* p = mem::malloc_numa(bytes, static_cast<int>(r));
             size_t allocSize = mem::malloc_numa_size(bytes);
 
-            const char* src =
-                static_cast<const char*>(attr.data()) +
-                shard.tupleBegin * elemSize;
             pool.dispatch(p, src, bytes);
             mem::populate_pages(p, bytes);
 
@@ -334,8 +342,13 @@ void verifyNumaPlacement(Relation& rel) {
       for (size_t r = 0; r < NUM_NUMA_REGIONS; ++r) {
          size_t shardTuples =
              rel.numaShards[r].tupleEnd - rel.numaShards[r].tupleBegin;
-         verifyShard(r, "shard", rel.numaShards[r].columns, shardTuples,
-                     rel.attributes);
+         // only the copies: lean-loading leaves other columns in the
+         // imported mapping, which is not placed per region
+         std::unordered_map<std::string, void*> copies;
+         for (auto& kv : rel.numaShards[r].columns)
+            for (auto& m : rel.numaShards[r].mmaps)
+               if (m.first == kv.second) copies.insert(kv);
+         verifyShard(r, "shard", copies, shardTuples, rel.attributes);
       }
    }
 #endif

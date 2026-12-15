@@ -26,6 +26,9 @@
 #   DEBUG     ON | OFF                                      [OFF]
 #   HUGE      ON | OFF, HUGE_2MB_MALLOC_HUGE                [ON]
 #   TIMEOUT   seconds per run_tpch invocation               [3600]
+#   LEAN      ON: lean-loading (LEAN_LOADING) for the shard
+#             configs, which then copy only the columns the
+#             QUERIES read; named <config>_lean              [OFF]
 #   STALL     seconds without run_tpch stderr output before
 #             it is stopped as hung; the unfinished counts
 #             then run once more (e<engine>_resume.*)        [3600]
@@ -86,6 +89,7 @@ BEFORE=${BEFORE:-}
 GATES=${GATES:-default}
 REGISTER=${REGISTER:-1}
 STALL=${STALL:-3600}
+LEAN=${LEAN:-OFF}
 TPCH_PATH=${TPCH_PATH:-/tank/alexb/swole/tpch/sf$SF}
 case "$BENCH_HOST" in
   dubliner|roquefort|manchego|burrata|kafir|rpi5) MACHINE=$BENCH_HOST ;;
@@ -112,7 +116,7 @@ mkdir -p "$OUT"
   echo "date: $(date -Is)"
   echo "git:  $(git -C "$ROOT" rev-parse --short HEAD)"
   echo "CONFIGS: $CONFIGS  ENGINES: $ENGINES  QUERIES: $QUERIES  THREADS: $THREADS"
-  echo "SF: $SF  REPS: $REPS  SETTLE: $SETTLE  DEBUG: $DEBUG  HUGE: $HUGE  DIGEST: $DIGEST"
+  echo "SF: $SF  REPS: $REPS  SETTLE: $SETTLE  DEBUG: $DEBUG  HUGE: $HUGE  DIGEST: $DIGEST  LEAN: $LEAN"
   echo "numa_balancing: $(cat /proc/sys/kernel/numa_balancing 2>/dev/null)"
   echo "BEFORE: ${BEFORE:-none}  GATES: $GATES"
   free -g | head -2 || true
@@ -227,13 +231,17 @@ for c in $CONFIGS; do
   else
     S="$ROOT"; name="$c"; tag=""
   fi
-  B="$ROOT/build_flags/$BENCH_HOST/numa_${COMPILER}_${c}_dbg${DEBUG}_huge${HUGE}$tag"
+  # lean-loading only changes what NUMA_SHARD copies
+  lean=""; [ "$LEAN" = ON ] && [ "${c#shard}" != "$c" ] && lean=_lean
+  name="$name$lean"
+  B="$ROOT/build_flags/$BENCH_HOST/numa_${COMPILER}_${c}${lean}_dbg${DEBUG}_huge${HUGE}$tag"
   D="$OUT/${COMPILER}_$name"
   mkdir -p "$D"
   # shellcheck disable=SC2207
   cmake_args=(-S "$S" -B "$B" -DCMAKE_BUILD_TYPE=Release
     -DCOMPILER="$COMPILER" -DTARGET_MACHINE="$MACHINE"
-    -DNUMA_DEBUG="$DEBUG" -DHUGE_2MB_MALLOC_HUGE="$HUGE" $(config_flags "$c"))
+    -DNUMA_DEBUG="$DEBUG" -DHUGE_2MB_MALLOC_HUGE="$HUGE" $(config_flags "$c")
+    $([ -n "$lean" ] && echo -DLEAN_LOADING=ON))
   # Configured twice: CMakeLists.txt rebuilds CMAKE_CXX_FLAGS_RELEASE from
   # itself, so the first configure of a build dir drops -DNDEBUG.
   if ! { cmake "${cmake_args[@]}" > "$D/build.log" 2>&1 &&
@@ -250,7 +258,7 @@ for c in $CONFIGS; do
   # database config name: numa_<config>, plus what differs from HUGE=ON,
   # DEBUG=OFF; _before sources are a git archive and are not registered
   if [ "$src" = after ]; then
-    reg_name="numa_$c$([ "$HUGE" = ON ] || echo _nohuge)$([ "$DEBUG" = OFF ] || echo _debug)"
+    reg_name="numa_$c$lean$([ "$HUGE" = ON ] || echo _nohuge)$([ "$DEBUG" = OFF ] || echo _debug)"
     register_build "$D" "$B" "$reg_name" "${cmake_args[@]}"
   fi
   # GATES: steal-gate values (NUMA_STEAL_GATE_US) for the shard configs of

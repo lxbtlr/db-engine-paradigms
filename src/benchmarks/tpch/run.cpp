@@ -5,11 +5,14 @@
 #include <exception>
 #include <iostream>
 #include <iterator>
+#include <string>
 #include <sstream>
 #include <sys/mman.h>
 #include <thread>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "benchmarks/tpch/Queries.hpp"
 #ifdef CANARY_IN_BENCH
@@ -346,6 +349,47 @@ int main(int argc, char* argv[]) {
     // imported columns (still mapped), so each thread count of a -t list
     // gets its own placement without reloading the data. Returns whether the
     // shards changed.
+    const std::unordered_set<std::string>* copyOnly = nullptr;
+#ifdef LEAN_LOADING
+    // lean-loading: copy only the columns the -q queries read (both engines'
+    // plans in benchmarks/tpch/queries/q<N>.cpp); the others stay in the
+    // imported mapping. No -q: every query below.
+    const std::unordered_map<std::string, std::vector<const char*>> queryColumns = {
+        {"1", {"l_discount", "l_extendedprice", "l_linestatus", "l_quantity",
+               "l_returnflag", "l_shipdate", "l_tax"}},
+        {"3", {"c_custkey", "c_mktsegment", "l_discount", "l_extendedprice",
+               "l_orderkey", "l_shipdate", "o_custkey", "o_orderdate",
+               "o_orderkey", "o_shippriority"}},
+        {"5", {"c_custkey", "c_nationkey", "l_discount", "l_extendedprice",
+               "l_orderkey", "l_suppkey", "n_name", "n_nationkey",
+               "n_regionkey", "o_custkey", "o_orderdate", "o_orderkey",
+               "r_name", "r_regionkey", "s_nationkey", "s_suppkey"}},
+        {"6", {"l_discount", "l_extendedprice", "l_quantity", "l_shipdate"}},
+        {"9", {"l_discount", "l_extendedprice", "l_orderkey", "l_partkey",
+               "l_quantity", "l_suppkey", "n_name", "n_nationkey",
+               "o_orderdate", "o_orderkey", "p_name", "p_partkey",
+               "ps_partkey", "ps_suppkey", "ps_supplycost", "s_nationkey",
+               "s_suppkey"}},
+        {"18", {"c_custkey", "c_name", "l_orderkey", "l_quantity",
+                "o_custkey", "o_orderdate", "o_orderkey", "o_totalprice"}}};
+    std::unordered_set<std::string> leanColumns;
+    {
+       std::istringstream ss(selectedQuery);
+       std::string qn;
+       bool any = false;
+       while (std::getline(ss, qn, ','))
+          if (!qn.empty()) {
+             any = true;
+             auto it = queryColumns.find(qn);
+             if (it != queryColumns.end())
+                leanColumns.insert(it->second.begin(), it->second.end());
+          }
+       if (!any)
+          for (auto& kv : queryColumns)
+             leanColumns.insert(kv.second.begin(), kv.second.end());
+    }
+    copyOnly = &leanColumns;
+#endif
     size_t shardedRegions = 0;
     auto shardFor = [&](size_t nrThreads) {
        size_t nActive = runtime::activeRegions(nrThreads);
@@ -353,7 +397,17 @@ int main(int argc, char* argv[]) {
        for (auto& name : shardTables) {
           if (!tpch.hasRelation(name)) continue;
           if (shardedRegions) runtime::numaFreeShards(tpch[name]);
-          runtime::numaShardRelation(tpch[name], nActive);
+          runtime::numaShardRelation(tpch[name], nActive, copyOnly);
+          if (copyOnly) {
+             size_t copied = 0, bytes = 0;
+             for (auto& kv : tpch[name].attributes)
+                if (copyOnly->count(kv.first)) {
+                   copied++;
+                   bytes += tpch[name].nrTuples * kv.second.type->rt_size();
+                }
+             fprintf(stderr, "lean-loading: %s copies %zu of %zu columns (%.2f GB)\n",
+                     name, copied, tpch[name].attributes.size(), bytes / 1e9);
+          }
           fprintf(stderr, "NUMA sharding: %s sharded across %zu of %zu regions\n",
                   name, nActive, runtime::NUM_NUMA_REGIONS);
           for (size_t r = 0; r < runtime::NUM_NUMA_REGIONS; ++r) {

@@ -2,6 +2,8 @@
 
 #include "common/runtime/Concurrency.hpp"
 #include "common/runtime/Database.hpp"
+#include <string>
+#include <unordered_set>
 
 // Use CFG_NUM_REGIONS from CMake; fallback matches Concurrency.hpp default
 #ifndef CFG_NUM_REGIONS
@@ -30,7 +32,11 @@ void numaFreeReplicas(Relation& rel);
 /// file-backed mmap.
 /// nActiveRegions: only populate shards 0..nActiveRegions-1 (data placed only
 /// on nodes that have threads).  Defaults to NUM_NUMA_REGIONS.
-void numaShardRelation(Relation& rel, size_t nActiveRegions = CFG_NUM_REGIONS);
+/// copyOnly (lean-loading): copy only these columns; every other column of a
+/// shard points into the original mapping at the shard's first tuple, so a
+/// query reading it stays correct (it just is not region-local).
+void numaShardRelation(Relation& rel, size_t nActiveRegions = CFG_NUM_REGIONS,
+                       const std::unordered_set<std::string>* copyOnly = nullptr);
 
 /// Free all NUMA shards for a relation.
 void numaFreeShards(Relation& rel);
