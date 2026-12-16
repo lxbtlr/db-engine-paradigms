@@ -49,6 +49,7 @@ OPTION(NUMA_ALLOC "Replicate base-table columns per NUMA region" OFF)
 OPTION(NUMA_SHARD "Shard base-table columns across NUMA regions" OFF)
 OPTION(LEAN_LOADING "lean-loading: NUMA_SHARD copies only the columns the selected queries read" OFF)
 OPTION(THREAD_PIN_PACKED "Pack threads per socket (vs spread round-robin)" OFF)
+OPTION(THREAD_PIN_REGION "Fill one region's cores and SMT siblings before the next" OFF)
 OPTION(NUMA_DEBUG "Enable NUMA allocation debug logging and placement verification" OFF)
 
 # ── Machine topology ─────────────────────────────────────────────────────
@@ -277,6 +278,13 @@ ENDIF()
 
 IF(THREAD_PIN_PACKED)
   ADD_DEFINITIONS(-DTHREAD_PIN_PACKED)
+ENDIF()
+# the NUMA_SHARD steal ranks assume the packed or spread order
+IF(THREAD_PIN_REGION)
+  IF(THREAD_PIN_PACKED OR NUMA_SHARD)
+    message(FATAL_ERROR "THREAD_PIN_REGION excludes THREAD_PIN_PACKED and NUMA_SHARD")
+  ENDIF()
+  ADD_DEFINITIONS(-DTHREAD_PIN_REGION)
 ENDIF()
 
 IF(NUMA_DEBUG)

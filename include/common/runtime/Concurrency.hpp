@@ -52,7 +52,9 @@ constexpr size_t PHYSICAL_CORES = SOCKETS_COUNT * CORES_PER_SOCKET;
 /// Packed (THREAD_PIN_PACKED): the physical cores of region 0, then of
 /// region 1, ...; SMT siblings only from thread PHYSICAL_CORES on, in the
 /// same region order.  Spread: round-robin over regions, also all physical
-/// cores before any sibling.
+/// cores before any sibling.  Region (THREAD_PIN_REGION): the physical cores
+/// of region 0, then its SMT siblings, then region 1, ...; a run of up to
+/// THREADS_PER_REGION threads stays in region 0.
 ///
 /// Three layout families:
 ///
@@ -72,7 +74,18 @@ constexpr size_t PHYSICAL_CORES = SOCKETS_COUNT * CORES_PER_SOCKET;
 ///          CCD 3: primaries 18-23, siblings 42-47
 ///
 inline size_t cpuOfThread(size_t tid) {
+#if defined(THREAD_PIN_REGION)
+   size_t region = tid / THREADS_PER_REGION % NUM_NUMA_REGIONS;
+   size_t j = tid % THREADS_PER_REGION;
+   size_t smt = j / CORES_PER_REGION, core = j % CORES_PER_REGION;
 #if defined(CPU_LAYOUT_CONTIGUOUS)
+   size_t socket = (region * CORES_PER_REGION) / CORES_PER_SOCKET;
+   size_t core_in_socket = (region * CORES_PER_REGION) % CORES_PER_SOCKET + core;
+   return socket * THREADS_PER_SOCKET + core_in_socket + smt * CORES_PER_SOCKET;
+#else
+   return smt * PHYSICAL_CORES + core * SOCKETS_COUNT + region;
+#endif
+#elif defined(CPU_LAYOUT_CONTIGUOUS)
    // Contiguous: sub-socket regions (CCD) or socket-level regions
 #ifdef THREAD_PIN_PACKED
    // Packed: fill one region's physical cores before moving to the next;
@@ -128,7 +141,9 @@ inline size_t nodeOfCpu(size_t cpu) { return regionOfCpu(cpu); }
 
 /// Map a thread id to its region (convenience: regionOfCpu(cpuOfThread(tid))).
 inline size_t regionOf(size_t tid) {
-#ifdef THREAD_PIN_PACKED
+#if defined(THREAD_PIN_REGION)
+   return tid / THREADS_PER_REGION % NUM_NUMA_REGIONS;
+#elif defined(THREAD_PIN_PACKED)
    return tid % PHYSICAL_CORES / CORES_PER_REGION;
 #else
    return tid % NUM_NUMA_REGIONS;
@@ -137,7 +152,10 @@ inline size_t regionOf(size_t tid) {
 
 /// Count how many distinct regions are occupied by nrThreads threads.
 inline size_t activeRegions(size_t nrThreads) {
-#ifdef THREAD_PIN_PACKED
+#if defined(THREAD_PIN_REGION)
+   size_t n = (nrThreads + THREADS_PER_REGION - 1) / THREADS_PER_REGION;
+   return n < NUM_NUMA_REGIONS ? n : NUM_NUMA_REGIONS;
+#elif defined(THREAD_PIN_PACKED)
    // siblings (threads past PHYSICAL_CORES) revisit regions already in use
    size_t cores = nrThreads < PHYSICAL_CORES ? nrThreads : PHYSICAL_CORES;
    size_t n = (cores + CORES_PER_REGION - 1) / CORES_PER_REGION;

@@ -8,6 +8,8 @@
 #   base_packed    THREAD_PIN_PACKED
 #   shard_spread   NUMA_SHARD
 #   shard_packed   NUMA_SHARD + THREAD_PIN_PACKED
+#   base_region    THREAD_PIN_REGION: one region's cores, then its SMT
+#                  siblings, before the next region
 # DEBUG=ON adds NUMA_DEBUG to every config (NUMA trace, placement checks;
 # not for timing).
 #
@@ -102,6 +104,7 @@ config_flags() {
     base_packed)  echo "-DTHREAD_PIN_PACKED=ON" ;;
     shard_spread) echo "-DNUMA_SHARD=ON" ;;
     shard_packed) echo "-DNUMA_SHARD=ON -DTHREAD_PIN_PACKED=ON" ;;
+    base_region)  echo "-DTHREAD_PIN_REGION=ON" ;;
     *) return 1 ;;
   esac
 }
