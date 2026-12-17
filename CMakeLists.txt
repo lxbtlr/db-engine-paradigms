@@ -55,30 +55,43 @@ OPTION(CANARY_IN_BENCH "Compile the canary into run_tpch (per-cell bracketing, -
 OPTION(HARDWARE_BENCHMARKS OFF)
 OPTION(INTERPRET_SEPARATE OFF)
 OPTION(HASH_SIZE_32 OFF)
+OPTION(USE_TCMALLOC "Use tcmalloc from gperftools as the allocator" OFF)
+OPTION(NUMA_ALLOC "Replicate base-table columns per NUMA region" OFF)
+OPTION(NUMA_SHARD "Shard base-table columns across NUMA regions" OFF)
+OPTION(LEAN_LOADING "lean-loading: NUMA_SHARD copies only the columns the selected queries read" OFF)
 OPTION(THREAD_PIN_PACKED "Pack threads per socket (vs spread round-robin)" OFF)
+OPTION(THREAD_PIN_REGION "Fill one region's cores and SMT siblings before the next" OFF)
+OPTION(NUMA_DEBUG "Enable NUMA allocation debug logging and placement verification" OFF)
 
 # ── Machine topology ─────────────────────────────────────────────────────
 # TARGET_MACHINE selects a preset for SOCKETS_COUNT, CORES_PER_SOCKET,
-# SMT_PER_CORE, and THREAD_PIN_PACKED.  Use "custom" to set them manually.
+# SMT_PER_CORE, NUM_REGIONS, and layout flags.  Use "custom" to set them manually.
 set(TARGET_MACHINE "custom" CACHE STRING
     "Machine topology preset: custom, dubliner, roquefort, manchego, burrata, kafir")
 OPTION(CPU_LAYOUT_CONTIGUOUS "Contiguous CPU numbering per node (vs interleaved)" OFF)
 
-set(SOCKETS_COUNT 4 CACHE STRING "Number of sockets/chiplets/memory domains")
-set(CORES_PER_SOCKET 22 CACHE STRING "Physical cores per socket/chiplet")
+set(SOCKETS_COUNT 4 CACHE STRING "Number of physical sockets")
+set(CORES_PER_SOCKET 22 CACHE STRING "Physical cores per socket")
 set(SMT_PER_CORE 2 CACHE STRING "Hardware threads per physical core")
+# NUM_REGIONS: number of memory/L3 domains for data sharding.
+# Defaults to SOCKETS_COUNT.  Override for sub-socket domains (e.g. CCDs).
+set(NUM_REGIONS 0 CACHE STRING "Sharding regions (0 = auto from SOCKETS_COUNT)")
 
 if(TARGET_MACHINE STREQUAL "dubliner")
-  # 4-socket Xeon, 22 cores/socket, 2-way SMT, interleaved CPU numbering
+  # 4-socket Xeon E7-8890v4, 22 cores/socket, 2-way SMT, interleaved CPU numbering
   set(SOCKETS_COUNT 4)
   set(CORES_PER_SOCKET 22)
   set(SMT_PER_CORE 2)
+  set(NUM_REGIONS 4)
   set(PRESET_TARGET_ARCH "native")
 elseif(TARGET_MACHINE STREQUAL "roquefort")
-  # 1-socket AMD EPYC 7443P (Zen3), 24 cores, 2-way SMT, 1 NUMA node
+  # 1-socket AMD EPYC 7443P (Zen3), 24 cores, 2-way SMT, 1 NUMA node, 4 CCDs
+  # L3 domains (CCDs): 0={0-5,24-29} 1={6-11,30-35} 2={12-17,36-41} 3={18-23,42-47}
+  # Primaries-first SMT, contiguous cores per CCD.
   set(SOCKETS_COUNT 1)
   set(CORES_PER_SOCKET 24)
   set(SMT_PER_CORE 2)
+  set(NUM_REGIONS 1)
   set(PRESET_TARGET_ARCH "native")
 elseif(TARGET_MACHINE STREQUAL "manchego")
   # 2-socket Intel Xeon Silver 4509Y (Sapphire Rapids), 8 cores/socket,
@@ -86,29 +99,37 @@ elseif(TARGET_MACHINE STREQUAL "manchego")
   set(SOCKETS_COUNT 2)
   set(CORES_PER_SOCKET 8)
   set(SMT_PER_CORE 2)
+  set(NUM_REGIONS 2)
   set(PRESET_TARGET_ARCH "sapphirerapids")
 elseif(TARGET_MACHINE STREQUAL "burrata")
   # 1-socket ARM Neoverse-N1, 128 cores, no SMT, 1 NUMA node
   set(SOCKETS_COUNT 1)
   set(CORES_PER_SOCKET 128)
   set(SMT_PER_CORE 1)
+  set(NUM_REGIONS 1)
   set(PRESET_TARGET_ARCH "neoverse-n1")
 elseif(TARGET_MACHINE STREQUAL "kafir")
   # 8-node Skylake-SP, 24 cores/node, 2-way SMT, contiguous CPU numbering
   set(SOCKETS_COUNT 8)
   set(CORES_PER_SOCKET 24)
   set(SMT_PER_CORE 2)
+  set(NUM_REGIONS 8)
   set(CPU_LAYOUT_CONTIGUOUS ON)
   set(PRESET_TARGET_ARCH "skylake-x")
 elseif(TARGET_MACHINE STREQUAL "rpi5")
   # Raspberry Pi 5: Broadcom BCM2712 (4x Cortex-A76), ARMv8.2-A, no SMT, 1 NUMA node
-  # -march=native is broken on RPi (missing /proc/cpuinfo fields), so we specify explicitly
   set(SOCKETS_COUNT 1)
   set(CORES_PER_SOCKET 4)
   set(SMT_PER_CORE 1)
+  set(NUM_REGIONS 1)
   set(PRESET_TARGET_ARCH "cortex-a76")
 elseif(NOT TARGET_MACHINE STREQUAL "custom")
   message(FATAL_ERROR "Unknown TARGET_MACHINE: ${TARGET_MACHINE}. Valid: custom, dubliner, roquefort, manchego, burrata, kafir, rpi5")
+endif()
+
+# Default NUM_REGIONS to SOCKETS_COUNT if not set by preset or user
+if(NUM_REGIONS EQUAL 0)
+  set(NUM_REGIONS ${SOCKETS_COUNT})
 endif()
 
 IF(CPU_LAYOUT_CONTIGUOUS)
@@ -117,9 +138,17 @@ ENDIF()
 ADD_DEFINITIONS(-DCFG_SOCKETS_COUNT=${SOCKETS_COUNT})
 ADD_DEFINITIONS(-DCFG_CORES_PER_SOCKET=${CORES_PER_SOCKET})
 ADD_DEFINITIONS(-DCFG_SMT_PER_CORE=${SMT_PER_CORE})
-message(STATUS "TARGET_MACHINE=${TARGET_MACHINE}  =>  ${SOCKETS_COUNT}S x ${CORES_PER_SOCKET}C x ${SMT_PER_CORE}T  contiguous=${CPU_LAYOUT_CONTIGUOUS}")
+ADD_DEFINITIONS(-DCFG_NUM_REGIONS=${NUM_REGIONS})
+message(STATUS "TARGET_MACHINE=${TARGET_MACHINE}  =>  ${SOCKETS_COUNT}S x ${CORES_PER_SOCKET}C x ${SMT_PER_CORE}T  regions=${NUM_REGIONS}  contiguous=${CPU_LAYOUT_CONTIGUOUS}")
 OPTION(NO_HUGE_PAGES "Disable huge pages for malloc_huge" OFF)
 OPTION(HUGE_2MB_MALLOC_HUGE "Use 2MB hugetlb pages for malloc_huge" OFF)
+OPTION(HUGE_1GB_MALLOC_HUGE "Use 1GB huge pages for malloc_huge" OFF)
+OPTION(HUGE_1GB_MALLOC_NUMA "Use 1GB huge pages for malloc_numa" OFF)
+OPTION(WARM_PAGES "Touch all relation pages before measurement to warm page tables" OFF)
+OPTION(INTERLEAVE_HT "Interleave hash table pages across NUMA nodes" OFF)
+OPTION(HYPER_FLOAT "Let TBB hyper-engine threads float (no pinning)" OFF)
+OPTION(SCAN_STATIC_PARTITION "Static per-thread slice partitioning in Scan::next()" OFF)
+OPTION(ORIGINAL_GROUPLOOKUP "Use original single-pass GroupLookup (no prefetch split)" OFF)
 set(MORSEL_SIZE 10000 CACHE STRING "Morsel size for parallel scan loops")
 
 # VectorWise option bundles: each turns on its member options (which stay
@@ -174,6 +203,12 @@ foreach(bundle VW_PARITY VW_AGGR_UPDATE VW_GROUP_LOOKUP)
   endif()
 endforeach()
 
+IF(NUMA_ALLOC AND NUMA_SHARD)
+  message(FATAL_ERROR "NUMA_ALLOC and NUMA_SHARD are mutually exclusive. Pick one.")
+ENDIF()
+IF(SCAN_STATIC_PARTITION AND NUMA_SHARD)
+  message(FATAL_ERROR "SCAN_STATIC_PARTITION and NUMA_SHARD are mutually exclusive. Pick one.")
+ENDIF()
 OPTION(VW_USE_CRC32 "Set the default hashing method to CRC32hash for VectorWise" OFF)
 
 if (VW_USE_CRC32)
@@ -212,6 +247,11 @@ if(VW_CRC32_VPCLMUL)
   endif()
 endif()
 
+OPTION(VW_GROUP_AGGR "Perform group-wise GROUP BY aggregation for VectorWise" OFF)
+if (VW_GROUP_AGGR)
+  ADD_DEFINITIONS(-DVW_GROUP_AGGR=1)
+  message(STATUS "Building with VW_GROUP_AGGR")
+endif (VW_GROUP_AGGR)
 
 # HashGroup (GROUP BY) options. Each changes one part of the operator and can
 # be toggled on its own, with or without VW_GROUP_DISPATCH:
@@ -969,8 +1009,33 @@ ELSE()
   ADD_DEFINITIONS(-DHASH_SIZE=64)
 ENDIF()
 
+IF(NUMA_ALLOC)
+  ADD_DEFINITIONS(-DNUMA_ALLOC)
+ENDIF()
+
+IF(NUMA_SHARD)
+  ADD_DEFINITIONS(-DNUMA_SHARD)
+ENDIF()
+IF(LEAN_LOADING)
+  IF(NOT NUMA_SHARD)
+    message(FATAL_ERROR "LEAN_LOADING selects the columns NUMA_SHARD copies; it needs NUMA_SHARD=ON")
+  ENDIF()
+  ADD_DEFINITIONS(-DLEAN_LOADING)
+ENDIF()
+
 IF(THREAD_PIN_PACKED)
   ADD_DEFINITIONS(-DTHREAD_PIN_PACKED)
+ENDIF()
+# the NUMA_SHARD steal ranks assume the packed or spread order
+IF(THREAD_PIN_REGION)
+  IF(THREAD_PIN_PACKED OR NUMA_SHARD)
+    message(FATAL_ERROR "THREAD_PIN_REGION excludes THREAD_PIN_PACKED and NUMA_SHARD")
+  ENDIF()
+  ADD_DEFINITIONS(-DTHREAD_PIN_REGION)
+ENDIF()
+
+IF(NUMA_DEBUG)
+  ADD_DEFINITIONS(-DNUMA_DEBUG)
 ENDIF()
 
 IF(NO_HUGE_PAGES)
@@ -981,8 +1046,38 @@ IF(HUGE_2MB_MALLOC_HUGE)
   ADD_DEFINITIONS(-DHUGE_2MB_MALLOC_HUGE)
 ENDIF()
 
+IF(HUGE_1GB_MALLOC_HUGE)
+  ADD_DEFINITIONS(-DHUGE_1GB_MALLOC_HUGE)
+ENDIF()
+
+IF(HUGE_1GB_MALLOC_NUMA)
+  ADD_DEFINITIONS(-DHUGE_1GB_MALLOC_NUMA)
+ENDIF()
+
+IF(WARM_PAGES)
+  ADD_DEFINITIONS(-DWARM_PAGES)
+ENDIF()
+
+IF(INTERLEAVE_HT)
+  ADD_DEFINITIONS(-DINTERLEAVE_HT)
+ENDIF()
+
+IF(HYPER_FLOAT)
+  ADD_DEFINITIONS(-DHYPER_FLOAT)
+ENDIF()
+
+IF(SCAN_STATIC_PARTITION)
+  ADD_DEFINITIONS(-DSCAN_STATIC_PARTITION)
+ENDIF()
+
+IF(ORIGINAL_GROUPLOOKUP)
+  ADD_DEFINITIONS(-DORIGINAL_GROUPLOOKUP)
+ENDIF()
+
 ADD_DEFINITIONS(-DCFG_MORSEL_SIZE=${MORSEL_SIZE})
 
+# Always link libnuma — assertTopology() is unconditional
+set(NUMA_LIB numa)
 
 IF(AUTOVECTORIZE)
   set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -ftree-vectorize")
@@ -1123,6 +1218,7 @@ ENDIF()
 
 
 
+
 add_library(common
   src/common/algebra/Operators.cpp
   src/common/algebra/Types.cpp
@@ -1141,7 +1237,7 @@ target_include_directories(common PUBLIC
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/3rdparty/simde>
     $<INSTALL_INTERFACE:include>
     PRIVATE src)
-target_link_libraries(common)
+target_link_libraries(common ${NUMA_LIB})
 
 
 set(HYPER_TRANSLATORS
@@ -1221,12 +1317,6 @@ add_executable(run_tpch
   ${HYPER_TRANSLATORS}
   src/benchmarks/tpch/run.cpp
   )
-target_include_directories(run_tpch PUBLIC
-    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-    $<INSTALL_INTERFACE:include>
-    PRIVATE src)
-target_link_libraries(run_tpch tpch hyper vectorwise common ${JEVENTSLIB})
-
 # Embed the git commit so the canary's version is reproducible/attributable.
 execute_process(
   COMMAND git rev-parse --short HEAD
@@ -1238,6 +1328,11 @@ if(NOT GIT_COMMIT_SHORT)
   set(GIT_COMMIT_SHORT "unknown")
 endif()
 target_compile_definitions(run_tpch PRIVATE GIT_COMMIT_SHORT="${GIT_COMMIT_SHORT}")
+target_include_directories(run_tpch PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:include>
+    PRIVATE src)
+target_link_libraries(run_tpch tpch hyper vectorwise common ${JEVENTSLIB})
 
 # Opt-in: compile the canary into run_tpch (per-cell bracketing via -c/-C).
 if(CANARY_IN_BENCH)
@@ -1245,6 +1340,10 @@ if(CANARY_IN_BENCH)
 endif()
 
 # ── Standalone canary tool ────────────────────────────────────────────────
+# A frozen reference measurement run before/after a job by the run-job
+# prologue/epilogue. Deliberately a SEPARATE executable so run_tpch carries no
+# canary code in its critical path. It embeds the same git commit so its
+# version is reproducible/attributable.
 add_executable(canary src/tools/canary.cpp)
 target_include_directories(canary PRIVATE include)
 target_compile_definitions(canary PRIVATE GIT_COMMIT_SHORT="${GIT_COMMIT_SHORT}")

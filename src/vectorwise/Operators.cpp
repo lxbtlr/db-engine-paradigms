@@ -10,6 +10,9 @@
 #ifdef VW_AGGR_DIRECT
 #include "vectorwise/AggrDirect.hpp"
 #endif
+#if defined(NUMA_DEBUG) && defined(NUMA_SHARD)
+#include <cstdio>
+#endif
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -67,8 +70,204 @@ Scan::Scan(Shared& s, size_t n, size_t v)
    size_t scanMorselSize = CFG_MORSEL_SIZE;
    if (vecSize < scanMorselSize) scanChunkSize = scanMorselSize / vecSize + 1;
    vecInChunk = scanChunkSize;
+
+#ifdef SCAN_STATIC_PARTITION
+   homeSlice = runtime::this_worker->worker_id;
+   currentStealIdx = 0;
+   shared.init(n, runtime::this_worker->group->size);
+#elif defined(NUMA_SHARD)
+   // Compute steal order from this worker's identity
+#ifdef NUMA_DEBUG
+   fprintf(stderr, "[SCAN_CTOR] this_worker=%p worker_id=%zu nrTuples=%zu vecSize=%zu\n",
+           (void*)runtime::this_worker,
+           runtime::this_worker ? runtime::this_worker->worker_id : 999999,
+           n, v);
+#endif
+   homeNode = runtime::regionOf(runtime::this_worker->worker_id);
+#ifdef NUMA_DEBUG
+   fprintf(stderr, "[SCAN_CTOR] homeNode=%zu\n", homeNode);
+#endif
+   constexpr size_t N = runtime::NUM_NUMA_REGIONS;
+
+   // Intra-node rank: how many workers with lower worker_id map to the same node
+   size_t myId = runtime::this_worker->worker_id;
+   size_t rank = 0;
+#ifdef THREAD_PIN_PACKED
+   rank = myId / runtime::PHYSICAL_CORES * runtime::CORES_PER_REGION +
+          myId % runtime::PHYSICAL_CORES % runtime::CORES_PER_REGION;
+#else
+   rank = myId / runtime::NUM_NUMA_REGIONS;
+#endif
+
+   // ring[k] = (home + 1 + ((rank + k) % (N-1))) % N
+   stealOrder[0] = homeNode;
+   if constexpr (N > 1) {
+      for (size_t k = 0; k < N - 1; ++k)
+         stealOrder[k + 1] = (homeNode + 1 + ((rank + k) % (N - 1))) % N;
+   }
+   currentStealIdx = 0;
+#endif
 }
 
+#ifdef NUMA_SHARD
+void Scan::addConsumer(void** colPtr, size_t typeSize,
+                       std::array<void*, runtime::NUM_NUMA_REGIONS> shardBases) {
+   Consumer c;
+   c.location = colPtr;
+   c.vecBytes = vecSize * typeSize;
+   c.elemSize = typeSize;
+   c.shardBases = shardBases;
+   consumers.push_back(c);
+}
+
+#ifdef NUMA_DEBUG
+Scan::~Scan() {
+   // one record per worker's scan: arrival, CPU region, morsels per shard
+   if (!ntArriveNs) return; // never pulled
+   numa_trace::VwScan v;
+   v.shared = &shared;
+   v.arriveNs = ntArriveNs;
+   v.cpu = ntCpu;
+   v.tid = ntTid;
+   v.home = homeNode;
+   v.taken = ntTaken;
+   numa_trace::vwScan(v);
+}
+#endif
+
+size_t Scan::next() {
+   constexpr size_t N = runtime::NUM_NUMA_REGIONS;
+#ifdef NUMA_DEBUG
+   if (!ntArriveNs) {
+      ntArriveNs = numa_trace::nowNs();
+      ntCpu = sched_getcpu();
+      ntTid = syscall(SYS_gettid);
+   }
+#endif
+   size_t morselTuples = scanChunkSize * vecSize;
+
+   // Try to continue within current chunk (intra-chunk relative advance)
+   if (vecInChunk < scanChunkSize && currentStealIdx < N) {
+      size_t node = stealOrder[currentStealIdx];
+      size_t nodeTuples = shared.ranges[node].tupleEnd -
+                          shared.ranges[node].tupleBegin;
+      size_t nextLocalOffset = currentChunk * morselTuples + vecInChunk * vecSize;
+      if (nextLocalOffset < nodeTuples) {
+         auto nextBatchSize = std::min(nodeTuples - nextLocalOffset, vecSize);
+         for (auto& cons : consumers)
+            *cons.location =
+                (void*)(*(uint8_t**)cons.location + cons.vecBytes);
+         lastOffset = nextLocalOffset;
+         vecInChunk++;
+         return nextBatchSize;
+      }
+      // Chunk extends past shard end — fall through to get a new chunk
+      vecInChunk = scanChunkSize;
+   }
+
+   // Need a new chunk — try nodes in steal order
+   for (; currentStealIdx < N; ++currentStealIdx) {
+      size_t node = stealOrder[currentStealIdx];
+      size_t nodeTuples = shared.ranges[node].tupleEnd -
+                          shared.ranges[node].tupleBegin;
+      if (nodeTuples == 0) continue;
+
+      while (true) {
+         size_t chunk =
+             shared.nodePos[node].pos.fetch_add(1, std::memory_order_relaxed);
+         size_t localOffset = chunk * morselTuples;
+         if (localOffset >= nodeTuples) break;
+
+         currentChunk = chunk;
+         vecInChunk = 1;
+#ifdef NUMA_DEBUG
+         ntTaken[node]++;
+#endif
+
+         size_t nextBatchSize =
+             std::min(nodeTuples - localOffset, vecSize);
+
+         for (auto& cons : consumers)
+            *cons.location = static_cast<char*>(cons.shardBases[node]) +
+                             localOffset * cons.elemSize;
+         lastOffset = localOffset;
+         return nextBatchSize;
+      }
+   }
+
+   return EndOfStream;
+}
+#elif defined(SCAN_STATIC_PARTITION)
+void Scan::addConsumer(void** colPtr, size_t typeSize) {
+   PartConsumer c;
+   c.location = colPtr;
+   c.elemSize = typeSize;
+   c.vecBytes = vecSize * typeSize;
+   c.base = *colPtr; // capture column base pointer
+   consumers.push_back(c);
+}
+
+size_t Scan::next() {
+   size_t morselTuples = scanChunkSize * vecSize;
+   size_t numThreads = shared.numThreads;
+
+   // Try to continue within the current chunk (intra-chunk advance)
+   if (vecInChunk < scanChunkSize) {
+      size_t sliceIdx = (currentStealIdx == 0) ? homeSlice
+                        : ((homeSlice + currentStealIdx) % numThreads);
+      auto& slice = shared.slices[sliceIdx];
+      size_t sliceTuples = slice.tupleEnd - slice.tupleBegin;
+      size_t nextLocalOffset = currentChunk * morselTuples + vecInChunk * vecSize;
+      if (nextLocalOffset < sliceTuples) {
+         auto nextBatchSize = std::min(sliceTuples - nextLocalOffset, vecSize);
+         size_t absOffset = slice.tupleBegin + nextLocalOffset;
+         for (auto& cons : consumers)
+            *cons.location = static_cast<char*>(cons.base) +
+                             absOffset * cons.elemSize;
+         lastOffset = absOffset;
+         vecInChunk++;
+         return nextBatchSize;
+      }
+      // Chunk extends past slice end — fall through to get a new chunk
+      vecInChunk = scanChunkSize;
+   }
+
+   // Need a new chunk — try home slice first, then steal from others
+   for (; currentStealIdx < numThreads; ++currentStealIdx) {
+      size_t sliceIdx = (currentStealIdx == 0) ? homeSlice
+                        : ((homeSlice + currentStealIdx) % numThreads);
+      auto& slice = shared.slices[sliceIdx];
+
+      // Check exhausted flag before paying for fetch_add
+      if (slice.exhausted.load(std::memory_order_acquire)) continue;
+
+      size_t sliceTuples = slice.tupleEnd - slice.tupleBegin;
+      if (sliceTuples == 0) continue;
+
+      while (true) {
+         size_t chunk = slice.pos.fetch_add(1, std::memory_order_relaxed);
+         size_t localOffset = chunk * morselTuples;
+         if (localOffset >= sliceTuples) {
+            slice.exhausted.store(true, std::memory_order_release);
+            break;
+         }
+
+         currentChunk = chunk;
+         vecInChunk = 1;
+
+         size_t nextBatchSize = std::min(sliceTuples - localOffset, vecSize);
+         size_t absOffset = slice.tupleBegin + localOffset;
+         for (auto& cons : consumers)
+            *cons.location = static_cast<char*>(cons.base) +
+                             absOffset * cons.elemSize;
+         lastOffset = absOffset;
+         return nextBatchSize;
+      }
+   }
+
+   return EndOfStream;
+}
+#else
 void Scan::addConsumer(void** colPtr, size_t typeSize) {
    consumers.emplace_back(colPtr, vecSize * typeSize);
 }
@@ -99,6 +298,7 @@ size_t Scan::next() {
    vecInChunk++;
    return nextBatchSize;
 }
+#endif
 
 ResultWriter::Input::Input(void* d, size_t size,
                            runtime::BlockRelation::Attribute attr)
