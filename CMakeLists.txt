@@ -131,6 +131,34 @@ set(MORSEL_SIZE 10000 CACHE STRING "Morsel size for parallel scan loops")
 #   VW_GROUP_LOOKUP  VW_GROUP_DISPATCH, VW_GROUP_BATCH_CREATE,
 #                    VW_GROUP_GLOBAL_DIRECT: HashGroup's key loop, group
 #                    creation and global-phase find-or-create
+#
+# Meta options: one per optimization category, each turns on its options
+# and bundles (applied before the bundles above, so a bundle it names
+# expands as usual):
+#   VW_META_HASH      hash function: VW_USE_CRC32 (VW_SIMD_HASH is a no-op
+#                     with it)
+#   VW_META_COMPOUND  compound primitives: VW_PROJ_COMPOUND,
+#                     VW_CONCAT_COMPOUND, VW_CONCAT_HASH_COMPOUND,
+#                     VW_SEL_COMPOUND
+#   VW_META_SIMD      SIMD kernels: VW_SIMD_SEL
+#   VW_META_LOOKUP    hash lookup: VW_GROUP_LOOKUP, VW_AGGR_UPDATE
+OPTION(VW_META_HASH "Hash function: VW_USE_CRC32" OFF)
+OPTION(VW_META_COMPOUND "Compound primitives: VW_PROJ_COMPOUND + VW_CONCAT_COMPOUND + VW_CONCAT_HASH_COMPOUND + VW_SEL_COMPOUND" OFF)
+OPTION(VW_META_SIMD "SIMD kernels: VW_SIMD_SEL" OFF)
+OPTION(VW_META_LOOKUP "Hash lookup: VW_GROUP_LOOKUP + VW_AGGR_UPDATE" OFF)
+set(VW_META_VW_META_HASH VW_USE_CRC32)
+set(VW_META_VW_META_COMPOUND VW_PROJ_COMPOUND VW_CONCAT_COMPOUND VW_CONCAT_HASH_COMPOUND VW_SEL_COMPOUND)
+set(VW_META_VW_META_SIMD VW_SIMD_SEL)
+set(VW_META_VW_META_LOOKUP VW_GROUP_LOOKUP VW_AGGR_UPDATE)
+foreach(meta VW_META_HASH VW_META_COMPOUND VW_META_SIMD VW_META_LOOKUP)
+  if(${meta})
+    foreach(opt ${VW_META_${meta}})
+      set(${opt} ON)
+    endforeach()
+    message(STATUS "Building with ${meta} (${VW_META_${meta}})")
+  endif()
+endforeach()
+
 OPTION(VW_PARITY "VW_JOIN_SEMI + VW_GROUP_HAVING" OFF)
 OPTION(VW_AGGR_UPDATE "VW_AGGR_FUSED + VW_AGGR_KINDS" OFF)
 OPTION(VW_GROUP_LOOKUP "VW_GROUP_DISPATCH + VW_GROUP_BATCH_CREATE + VW_GROUP_GLOBAL_DIRECT" OFF)

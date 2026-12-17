@@ -616,6 +616,10 @@ config_flags() {
     # AVX-512 machines, scalarload gather) for cross-machine comparisons
     fair_best_nosel)     echo "$(config_flags fair_best) -DVW_SIMD_SEL=OFF" ;;
     fair_best_avx2)      echo "$(config_flags fair_best) -DVW_SIMD_SEL=ON -DVW_SIMD_SEL_ISA=avx2 -DVW_SIMD_SEL_GATHER=scalarload" ;;
+    # the four meta options (CMakeLists.txt): hash function (CRC32), compound
+    # primitives, SIMD selection, hash lookup; fair_best's pool on CRC32
+    # instead of SIMD MurmurHash and without VW_PARITY
+    meta_all)            echo "-DVW_META_HASH=ON -DVW_META_COMPOUND=ON -DVW_META_SIMD=ON -DVW_META_LOOKUP=ON" ;;
     # jd_all_pc variants for one job with their base (dubliner's run-to-run
     # drift rules out pairs across jobs): autovectorized, scalar selection,
     # 512-bit selection (AVX-512 machines only)
