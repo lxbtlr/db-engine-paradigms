@@ -25,7 +25,12 @@ console = Console()
 
 BOOL_OPTIONS = [
     ("AUTOVECTORIZE",         "Allow the compiler to autovectorize",                      False),
+    ("SCAN_STATIC_PARTITION", "Static per-thread slice partitioning in Scan::next()",     False),
+    ("ORIGINAL_GROUPLOOKUP",  "Use original single-pass GroupLookup (no prefetch split)", False),
+    ("NUMA_ALLOC",            "Replicate base-table columns per NUMA region (4x copy)",   False),
+    ("NUMA_SHARD",            "Shard base-table columns across NUMA regions",             False),
     ("THREAD_PIN_PACKED",     "Pack threads per socket (vs spread round-robin)",           False),
+    ("NUMA_DEBUG",            "NUMA placement verification (move_pages)",                  False),
     ("VW_USE_CRC32",          "Use CRC32 hashing for VectorWise (default: MurMurHash)",   False),
     ("VECTORWISE_BRANCHING",  "Use branching vectorwise primitives",                       False),
     ("AVX512EXPERIMENTS",     "Enable AVX512 experiment targets",                          False),
@@ -55,6 +60,11 @@ BOOL_OPTIONS = [
     ("VW_Q9_FIELD_ORDER",     "TPC-H Q9: ps_supplycost before n_name in partsupp join",    False),
     ("VW_CRC32_FAST",         "Bit-identical CRC32Hash speedups (needs VW_USE_CRC32)",     False),
     ("VW_CRC32_VPCLMUL",      "CRC32Hash with VPCLMULQDQ, 8 keys/zmm (needs VW_USE_CRC32)", False),
+    ("HUGE_1GB_MALLOC_HUGE",  "Use 1GB huge pages for malloc_huge",                       False),
+    ("HUGE_1GB_MALLOC_NUMA",  "Use 1GB huge pages for malloc_numa",                       False),
+    ("WARM_PAGES",            "Touch all relation pages before measurement",               False),
+    ("INTERLEAVE_HT",         "Interleave hash table pages across NUMA nodes",             False),
+    ("HYPER_FLOAT",           "Let TBB hyper-engine threads float (no pinning)",           False),
 ]
 
 # VW_SIMD_SEL gathered-input (selsel) kernels
@@ -82,29 +92,31 @@ TARGET_ARCH_CHOICES = [
 BUILD_TYPES = ["Release", "RelWithDebInfo", "Debug"]
 
 # ── Machine topology presets ──────────────────────────────────────────────
-# Each entry: (SOCKETS_COUNT, CORES_PER_SOCKET, SMT_PER_CORE, CPU_LAYOUT_CONTIGUOUS, TARGET_ARCH)
+# Each entry: (SOCKETS_COUNT, CORES_PER_SOCKET, SMT_PER_CORE, CPU_LAYOUT_CONTIGUOUS, TARGET_ARCH, NUM_REGIONS)
 
 MACHINE_PRESETS = {
-    "dubliner":  (4, 22, 2, False, "native"),           # 4-socket Xeon, interleaved
-    "roquefort": (1, 24, 2, False, "native"),            # 1-socket AMD EPYC 7443P (Zen3)
-    "manchego":  (2, 8, 2, False, "sapphirerapids"),     # 2-socket Xeon Silver 4509Y (SPR)
-    "burrata":   (1, 128, 1, False, "neoverse-n1"),      # 1-socket ARM Neoverse-N1
-    "kafir":     (8, 24, 2, True, "skylake-x"),          # 8-node Skylake-SP, contiguous
-    "rpi5":      (1, 4, 1, False, "cortex-a76"),          # Raspberry Pi 5 (BCM2712, 4x Cortex-A76)
+    "dubliner":  (4, 22, 2, False, "native", 4),          # 4-socket Xeon, interleaved
+    "roquefort": (1, 24, 2, True, "native", 4),            # 1-socket AMD EPYC 7443P (Zen3), 4 CCDs
+    "manchego":  (2, 8, 2, False, "sapphirerapids", 2),    # 2-socket Xeon Silver 4509Y (SPR)
+    "burrata":   (1, 128, 1, False, "neoverse-n1", 1),     # 1-socket ARM Neoverse-N1
+    "kafir":     (8, 24, 2, True, "skylake-x", 8),         # 8-node Skylake-SP, contiguous
+    "rpi5":      (1, 4, 1, False, "cortex-a76", 1),        # Raspberry Pi 5 (BCM2712, 4x Cortex-A76)
     "custom":    None,  # user sets values manually
 }
 
 # ── Preset configurations ─────────────────────────────────────────────────
 
-PRESETS = {
+PRESETS = { # untested
     "ARM baseline": {
         "COMPILER": "clang",
         "TARGET_ARCH": "neoverse-n1",
+        "SCAN_STATIC_PARTITION": True,
     },
     "ARM optimized": {
         "COMPILER": "clang",
         "TARGET_ARCH": "neoverse-n1",
-        "AUTOVECTORIZE": True,
+        "SCAN_STATIC_PARTITION": True,
+        "NUMA_ALLOC": True,
     },
     "x86 baseline": {
         "TARGET_ARCH": "native",
@@ -113,13 +125,22 @@ PRESETS = {
         "TARGET_ARCH": "skylake-x",
         "AVX512EXPERIMENTS": True,
     },
+    "x86 NUMA shard": {
+        "TARGET_ARCH": "native",
+        "NUMA_SHARD": True,
+    },
     "Custom": None,
 }
 
 # ── Validation ────────────────────────────────────────────────────────────
 
 def validate_options(opts):
-    return []
+    errors = []
+    if opts.get("NUMA_ALLOC") and opts.get("NUMA_SHARD"):
+        errors.append("NUMA_ALLOC and NUMA_SHARD are mutually exclusive.")
+    if opts.get("SCAN_STATIC_PARTITION") and opts.get("NUMA_SHARD"):
+        errors.append("SCAN_STATIC_PARTITION and NUMA_SHARD are mutually exclusive.")
+    return errors
 
 # ── Interactive configuration ─────────────────────────────────────────────
 
@@ -146,6 +167,7 @@ def configure():
     opts["SOCKETS_COUNT"] = "4"
     opts["CORES_PER_SOCKET"] = "22"
     opts["SMT_PER_CORE"] = "2"
+    opts["NUM_REGIONS"] = "0"  # 0 = auto (defaults to SOCKETS_COUNT)
     opts["CPU_LAYOUT_CONTIGUOUS"] = False
     opts["BUILD_TYPE"] = "Release"
     opts["DATADIR"] = ""
@@ -181,6 +203,7 @@ def configure():
             opts["SMT_PER_CORE"] = str(mp[2])
             opts["CPU_LAYOUT_CONTIGUOUS"] = mp[3]
             opts["TARGET_ARCH"] = mp[4]
+            opts["NUM_REGIONS"] = str(mp[5])
         else:
             opts["SOCKETS_COUNT"] = questionary.text(
                 "Sockets / chiplets / memory domains:", default=opts["SOCKETS_COUNT"]).ask()
@@ -188,6 +211,8 @@ def configure():
                 "Cores per socket / chiplet:", default=opts["CORES_PER_SOCKET"]).ask()
             opts["SMT_PER_CORE"] = questionary.text(
                 "Hardware threads per core (SMT):", default=opts["SMT_PER_CORE"]).ask()
+            opts["NUM_REGIONS"] = questionary.text(
+                "Sharding regions (0 = auto from sockets):", default=opts["NUM_REGIONS"]).ask()
             opts["CPU_LAYOUT_CONTIGUOUS"] = questionary.confirm(
                 "Contiguous CPU numbering per node? (vs interleaved)", default=False).ask()
 
@@ -238,15 +263,15 @@ def configure():
         for name, _, _ in BOOL_OPTIONS[:3]:
             opts[name] = name in compiler_opts
 
-        # Build features group
-        feature_opts = questionary.checkbox(
-            "Build feature options (space to toggle):",
+        # NUMA group
+        numa_opts = questionary.checkbox(
+            "NUMA options (space to toggle):",
             choices=[
                 questionary.Choice(f"{name}: {desc}", value=name, checked=opts.get(name, default))
                 for name, desc, default in BOOL_OPTIONS[3:]
             ],
         ).ask()
-        if feature_opts is None:
+        if numa_opts is None:
             sys.exit(1)
         for name, _, _ in BOOL_OPTIONS[3:]:
             opts[name] = name in feature_opts
@@ -320,6 +345,7 @@ def build_cmake_args(opts):
         args.append(f"-DSOCKETS_COUNT={opts['SOCKETS_COUNT']}")
         args.append(f"-DCORES_PER_SOCKET={opts['CORES_PER_SOCKET']}")
         args.append(f"-DSMT_PER_CORE={opts['SMT_PER_CORE']}")
+        args.append(f"-DNUM_REGIONS={opts['NUM_REGIONS']}")
         val = "ON" if opts.get("CPU_LAYOUT_CONTIGUOUS", False) else "OFF"
         args.append(f"-DCPU_LAYOUT_CONTIGUOUS={val}")
     if opts["DATADIR"]:

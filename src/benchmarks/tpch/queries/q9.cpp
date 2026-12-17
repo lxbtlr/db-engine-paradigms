@@ -65,26 +65,59 @@ std::unique_ptr<runtime::Query> q9_hyper(runtime::Database& db,
    auto& supp = db["supplier"];
 
    // --- build ht for nation
+#ifdef NUMA_SHARD
+   auto n_nationkey = numaShardPtrs<types::Integer>(na, "n_nationkey");
+   auto n_name = numaShardPtrs<types::Char<25>>(na, "n_name");
+#else
    auto n_nationkey = na["n_nationkey"].data<types::Integer>();
    auto n_name = na["n_name"].data<types::Char<25>>();
+#endif
    Hashmapx<types::Integer, types::Char<25>, hash> ht1;
-   tbb::enumerable_thread_specific<runtime::Stack<decltype(ht1)::Entry>>
-       entries1;
+   EntryStacks<decltype(ht1)::Entry> entries1;
+#ifdef NUMA_SHARD
+   numa_parallel_scan(nrThreads, na, morselSize,
+       [&](size_t begin, size_t end, size_t node) {
+          auto& entries = entries1.local();
+          for (size_t i = begin; i < end; ++i) {
+             auto& key = n_nationkey[node][i];
+             entries.emplace_back(ht1.hash(key), key, n_name[node][i]);
+          }
+       });
+#else
    PARALLEL_SCAN(na.nrTuples, entries1, {
       auto& key = n_nationkey[i];
       entries.emplace_back(ht1.hash(key), key, n_name[i]);
    });
+#endif
    ht1.setSize(na.nrTuples);
    parallel_insert(entries1, ht1);
 
 
    // --- ht for bushy join
    Hashmapx<types::Integer, types::Char<25>, hash> ht2;
-   tbb::enumerable_thread_specific<runtime::Stack<decltype(ht2)::Entry>>
-     entries2;
+   EntryStacks<decltype(ht2)::Entry> entries2;
+   // do join nation-supplier and put result into bushy ht
+#ifdef NUMA_SHARD
+   auto s_suppkey = numaShardPtrs<types::Integer>(supp, "s_suppkey");
+   auto s_nationkey = numaShardPtrs<types::Integer>(supp, "s_nationkey");
+   auto found2 = numa_parallel_reduce(
+       nrThreads, supp, morselSize, size_t(0),
+       [&](size_t begin, size_t end, size_t node, size_t& acc) {
+          auto& entries = entries2.local();
+          for (size_t i = begin; i < end; ++i) {
+             auto& suppkey = s_suppkey[node][i];
+             auto& nationkey = s_nationkey[node][i];
+             auto name = ht1.findOne(nationkey);
+             if (name) {
+                entries.emplace_back(ht2.hash(suppkey), suppkey, *name);
+                acc++;
+             }
+          }
+       },
+       [](const size_t& a, const size_t& b) { return a + b; });
+#else
    auto s_suppkey = supp["s_suppkey"].data<types::Integer>();
    auto s_nationkey = supp["s_nationkey"].data<types::Integer>();
-   // do join nation-supplier and put result into bushy ht
    auto found2 = PARALLEL_SELECT(supp.nrTuples, entries2, {
       auto& suppkey = s_suppkey[i];
       auto& nationkey = s_nationkey[i];
@@ -94,17 +127,36 @@ std::unique_ptr<runtime::Query> q9_hyper(runtime::Database& db,
          found++;
       }
    });
+#endif
    ht2.setSize(found2);
    parallel_insert(entries2, ht2);
 
    // --- ht for join part-partsupp
    Hashset<types::Integer, hash> ht3;
-   tbb::enumerable_thread_specific<runtime::Stack<decltype(ht3)::Entry>>
-     entries3;
+   EntryStacks<decltype(ht3)::Entry> entries3;
    auto& part = db["part"];
+   // do selection on part and put selected elements into ht
+#ifdef NUMA_SHARD
+   auto p_partkey = numaShardPtrs<types::Integer>(part, "p_partkey");
+   auto p_name = numaShardPtrs<types::Varchar<55>>(part, "p_name");
+   auto found3 = numa_parallel_reduce(
+       nrThreads, part, morselSize, size_t(0),
+       [&](size_t begin, size_t end, size_t node, size_t& acc) {
+          auto& entries = entries3.local();
+          for (size_t i = begin; i < end; ++i) {
+             auto& pk = p_partkey[node][i];
+             auto& pn = p_name[node][i];
+             if (memmem(pn.value, pn.len, contains.value, contains.len) !=
+                 nullptr) {
+                entries.emplace_back(ht3.hash(pk), pk);
+                acc++;
+             }
+          }
+       },
+       [](const size_t& a, const size_t& b) { return a + b; });
+#else
    auto p_partkey = part["p_partkey"].data<types::Integer>();
    auto p_name = part["p_name"].data<types::Varchar<55>>();
-   // do selection on part and put selected elements into ht
    auto found3 = PARALLEL_SELECT(part.nrTuples, entries3, {
        auto& pk = p_partkey[i];
        auto& pn = p_name[i];
@@ -113,15 +165,37 @@ std::unique_ptr<runtime::Query> q9_hyper(runtime::Database& db,
           found++;
        }
      });
+#endif
    ht3.setSize(found3);
    parallel_insert(entries3, ht3);
 
    Hashmapx<tuple<types::Integer, types::Integer>,
             tuple<types::Char<25>, types::Numeric<12, 2>>, hash>
        ht4;
-   tbb::enumerable_thread_specific<runtime::Stack<decltype(ht4)::Entry>>
-       entries4;
+   EntryStacks<decltype(ht4)::Entry> entries4;
    auto& partsupp = db["partsupp"];
+#ifdef NUMA_SHARD
+   auto ps_partkey = numaShardPtrs<types::Integer>(partsupp, "ps_partkey");
+   auto ps_suppkey = numaShardPtrs<types::Integer>(partsupp, "ps_suppkey");
+   auto ps_supplycost = numaShardPtrs<types::Numeric<12, 2>>(partsupp, "ps_supplycost");
+   auto found4 = numa_parallel_reduce(
+       nrThreads, partsupp, morselSize, size_t(0),
+       [&](size_t begin, size_t end, size_t node, size_t& acc) {
+          auto& entries = entries4.local();
+          for (size_t i = begin; i < end; ++i) {
+             if (ht3.contains(ps_partkey[node][i])) {
+                auto nation = ht2.findOne(ps_suppkey[node][i]);
+                if (nation) {
+                   auto key = make_tuple(ps_partkey[node][i], ps_suppkey[node][i]);
+                   auto value = make_tuple(*nation, ps_supplycost[node][i]);
+                   entries.emplace_back(ht4.hash(key), key, value);
+                   acc++;
+                }
+             }
+          }
+       },
+       [](const size_t& a, const size_t& b) { return a + b; });
+#else
    auto ps_partkey = partsupp["ps_partkey"].data<types::Integer>();
    auto ps_suppkey = partsupp["ps_suppkey"].data<types::Integer>();
    auto ps_supplycost = partsupp["ps_supplycost"].data<types::Numeric<12, 2>>();
@@ -136,6 +210,7 @@ std::unique_ptr<runtime::Query> q9_hyper(runtime::Database& db,
          }
       }
    });
+#endif
    ht4.setSize(found4);
    parallel_insert(entries4, ht4);
 
@@ -145,9 +220,33 @@ std::unique_ptr<runtime::Query> q9_hyper(runtime::Database& db,
              types::Numeric<12, 2>, types::Numeric<12, 2>, types::Char<25>>,
        hash>
        ht5;
-   tbb::enumerable_thread_specific<runtime::Stack<decltype(ht5)::Entry>>
-       entries5;
+   EntryStacks<decltype(ht5)::Entry> entries5;
    auto& li = db["lineitem"];
+#ifdef NUMA_SHARD
+   auto l_orderkey = numaShardPtrs<types::Integer>(li, "l_orderkey");
+   auto l_partkey = numaShardPtrs<types::Integer>(li, "l_partkey");
+   auto l_suppkey = numaShardPtrs<types::Integer>(li, "l_suppkey");
+   auto l_extendedprice = numaShardPtrs<types::Numeric<12, 2>>(li, "l_extendedprice");
+   auto l_discount = numaShardPtrs<types::Numeric<12, 2>>(li, "l_discount");
+   auto l_quantity = numaShardPtrs<types::Numeric<12, 2>>(li, "l_quantity");
+   auto found5 = numa_parallel_reduce(
+       nrThreads, li, morselSize, size_t(0),
+       [&](size_t begin, size_t end, size_t node, size_t& acc) {
+          auto& entries = entries5.local();
+          for (size_t i = begin; i < end; ++i) {
+             auto part = ht4.findOne(make_tuple(l_partkey[node][i], l_suppkey[node][i]));
+             if (part) {
+                auto& key = l_orderkey[node][i];
+                auto value =
+                    make_tuple(l_extendedprice[node][i], l_discount[node][i],
+                               l_quantity[node][i], get<1>(*part), get<0>(*part));
+                entries.emplace_back(ht5.hash(key), key, value);
+                acc++;
+             }
+          }
+       },
+       [](const size_t& a, const size_t& b) { return a + b; });
+#else
    auto l_orderkey = li["l_orderkey"].data<types::Integer>();
    auto l_partkey = li["l_partkey"].data<types::Integer>();
    auto l_suppkey = li["l_suppkey"].data<types::Integer>();
@@ -166,17 +265,46 @@ std::unique_ptr<runtime::Query> q9_hyper(runtime::Database& db,
              found++;
           }
        });
+#endif
    ht5.setSize(found5);
    parallel_insert(entries5, ht5);
 
    auto& ord = db["orders"];
+#ifdef NUMA_SHARD
+   auto o_orderkey = numaShardPtrs<types::Integer>(ord, "o_orderkey");
+   auto o_orderdate = numaShardPtrs<types::Date>(ord, "o_orderdate");
+#else
    auto o_orderkey = ord["o_orderkey"].template data<types::Integer>();
    auto o_orderdate = ord["o_orderdate"].template data<types::Date>();
+#endif
    const auto one = types::Numeric<12, 2>::castString("1.00");
    const auto zero = types::Numeric<12, 4>::castString("0.00");
    auto groupOp = make_GroupBy<tuple<types::Char<25>, types::Integer>, types::Numeric<12, 4>, hash>(
        [](auto& acc, auto&& value) { acc += value; }, zero, nrThreads);
    // preaggregation
+#ifdef NUMA_SHARD
+   numa_parallel_scan(nrThreads, ord, morselSize,
+       [&](size_t begin, size_t end, size_t node) {
+          auto groupLocals = groupOp.preAggLocals();
+          for (size_t i = begin; i < end; ++i) {
+             auto h = ht5.hash(o_orderkey[node][i]);
+             auto entry = ht5.findOneEntry(o_orderkey[node][i], h);
+             for (; entry;
+                  entry = reinterpret_cast<decltype(entry)>(entry->h.next)) {
+                if (entry->h.hash != h || entry->k != o_orderkey[node][i]) continue;
+                auto& v = entry->v;
+                auto year = extractYear(o_orderdate[node][i]);
+                auto& extp = get<0>(v);
+                auto& disc = get<1>(v);
+                auto& quant = get<2>(v);
+                auto& supplcost = get<3>(v);
+                auto& name = get<4>(v);
+                auto amount = (extp * (one - disc)) - (supplcost * quant);
+                groupLocals.consume(make_tuple(name, year), amount);
+             }
+          }
+       });
+#else
    tbb::parallel_for(
        tbb::blocked_range<size_t>(0, ord.nrTuples, morselSize),
        [&](const tbb::blocked_range<size_t>& r) {
@@ -201,6 +329,7 @@ std::unique_ptr<runtime::Query> q9_hyper(runtime::Database& db,
              }
           }
        });
+#endif
 
    // --- output
    auto& result = resources.query->result;

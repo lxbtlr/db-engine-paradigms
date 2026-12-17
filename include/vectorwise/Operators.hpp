@@ -9,6 +9,9 @@
 #include "common/runtime/Query.hpp"
 #include "vectorwise/Primitives.hpp"
 #include "vectorwise/SimdConcat.hpp"
+#if defined(NUMA_DEBUG) && defined(NUMA_SHARD)
+#include "hyper/NumaTrace.hpp"
+#endif
 #include <atomic>
 #include <cstdint>
 #include <deque>
@@ -17,6 +20,7 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+#include <deque>
 
 // HashGroup's aggregate update: the aggregate list is recorded when any path
 // that reads it is compiled in; the per-vector group ids when the bucket or
@@ -151,10 +155,55 @@ template <typename PAYLOAD> class DebugOperator : public UnaryOperator {
 
 class Scan : public Operator {
  public:
+#ifdef NUMA_SHARD
+   struct Shared : public SharedState {
+      struct PaddedAtomic {
+         std::atomic<size_t> pos{0};
+         char pad_[64 - sizeof(std::atomic<size_t>)];
+      };
+      static_assert(sizeof(PaddedAtomic) == 64, "PaddedAtomic must be 64 bytes");
+      std::array<PaddedAtomic, runtime::NUM_NUMA_REGIONS> nodePos;
+      struct NodeRange {
+         size_t tupleBegin = 0;
+         size_t tupleEnd = 0;
+      };
+      std::array<NodeRange, runtime::NUM_NUMA_REGIONS> ranges;
+   };
+#elif defined(SCAN_STATIC_PARTITION)
+   struct Shared : public SharedState {
+      struct alignas(64) SliceState {
+         std::atomic<size_t> pos{0};
+         std::atomic<bool> exhausted{false};
+         size_t tupleBegin = 0;
+         size_t tupleEnd = 0;
+      };
+      std::unique_ptr<SliceState[]> slices;
+      std::once_flag initFlag;
+      size_t numThreads = 0;
+
+      void init(size_t nrTuples, size_t nThreads) {
+         std::call_once(initFlag, [&]() {
+            numThreads = nThreads;
+            slices = std::make_unique<SliceState[]>(nThreads);
+            size_t sliceSize = nrTuples / nThreads;
+            size_t remainder = nrTuples % nThreads;
+            size_t offset = 0;
+            for (size_t i = 0; i < nThreads; ++i) {
+               slices[i].tupleBegin = offset;
+               size_t thisSlice = sliceSize + (i < remainder ? 1 : 0);
+               offset += thisSlice;
+               slices[i].tupleEnd = offset;
+            }
+         });
+      }
+      Shared() = default;
+   };
+#else
    struct Shared : public SharedState {
       std::atomic<size_t> pos;
       Shared() : pos(0){};
    };
+#endif
 
  private:
    size_t scanChunkSize;
@@ -166,13 +215,52 @@ class Scan : public Operator {
    size_t nrTuples;
    size_t vecSize;
 
+#ifdef NUMA_SHARD
+   struct Consumer {
+      void** location;
+      size_t vecBytes;     // vecSize * typeSize
+      size_t elemSize;     // typeSize
+      std::array<void*, runtime::NUM_NUMA_REGIONS> shardBases;
+   };
+   std::vector<Consumer> consumers;
+
+   // Per-worker steal order and state
+   size_t homeNode;
+   std::array<size_t, runtime::NUM_NUMA_REGIONS> stealOrder;
+   size_t currentStealIdx;  // index into stealOrder for current node
+#ifdef NUMA_DEBUG
+   uint64_t ntArriveNs = 0; // first next() call
+   int ntCpu = -1;
+   long ntTid = 0;
+   std::array<size_t, runtime::NUM_NUMA_REGIONS> ntTaken{};
+#endif
+#elif defined(SCAN_STATIC_PARTITION)
+   struct PartConsumer {
+      void** location;   // pointer-to-pointer updated each batch
+      size_t elemSize;   // bytes per tuple element
+      size_t vecBytes;   // vecSize * elemSize
+      void* base;        // column base pointer for absolute positioning
+   };
+   std::vector<PartConsumer> consumers;
+   size_t homeSlice;
+   size_t currentStealIdx;
+#else
    std::vector<std::pair<void**, size_t>> consumers;
+#endif
 
  public:
    Scan(Shared& sm, size_t nrTuples, size_t vecSize);
+#if defined(NUMA_DEBUG) && defined(NUMA_SHARD)
+   ~Scan() override;
+#endif
+#ifdef NUMA_SHARD
+   void addConsumer(void** colPtr, size_t typeSize,
+                    std::array<void*, runtime::NUM_NUMA_REGIONS> shardBases);
+#else
    /// Add consumer to scan operator, typeSize is size of
    /// type pointed to by colPtr
    void addConsumer(void** colPtr, size_t typeSize);
+#endif
    virtual size_t next() override;
 };
 

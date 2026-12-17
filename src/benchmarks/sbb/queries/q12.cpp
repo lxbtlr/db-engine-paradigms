@@ -36,8 +36,7 @@ NOVECTORIZE std::unique_ptr<runtime::Query> q12_hyper(Database& db,
 
    // --- ht for join date-lineorder
    Hashset<types::Integer, hash> ht;
-   tbb::enumerable_thread_specific<runtime::Stack<decltype(ht)::Entry>>
-       entries1;
+   EntryStacks<decltype(ht)::Entry> entries1;
    auto& d = db["date"];
    auto d_yearmonthnum = d["d_yearmonthnum"].data<types::Integer>();
    auto d_datekey = d["d_datekey"].data<types::Integer>();
