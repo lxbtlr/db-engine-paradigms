@@ -26,6 +26,15 @@
 #include <unordered_map>
 #include <vector>
 
+/// PERF_KERNEL=1 in the environment: the counters include kernel mode
+inline bool perfKernel() {
+   static const bool on = [] {
+      const char* v = std::getenv("PERF_KERNEL");
+      return v && std::atoi(v) != 0;
+   }();
+   return on;
+}
+
 #ifdef __linux__
 #include <asm/unistd.h>
 #include <linux/perf_event.h>
@@ -334,7 +343,9 @@ struct PerfEvents {
          pe.disabled = true;
          pe.inherit = 1;
          pe.inherit_stat = 0;
-         pe.exclude_kernel = true;
+         // PERF_KERNEL=1: count kernel mode too (page faults, futex waits
+         // the user-only counts and the GHz column, cycles / on-CPU time, miss)
+         pe.exclude_kernel = !perfKernel();
          pe.exclude_hv = true;
          pe.read_format =
              PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;
@@ -359,7 +370,9 @@ struct PerfEvents {
          pe.disabled = true;
          pe.inherit = 1;
          pe.inherit_stat = 0;
-         pe.exclude_kernel = true;
+         // PERF_KERNEL=1: count kernel mode too (page faults, futex waits
+         // the user-only counts and the GHz column, cycles / on-CPU time, miss)
+         pe.exclude_kernel = !perfKernel();
          pe.exclude_hv = true;
          pe.read_format =
              PERF_FORMAT_TOTAL_TIME_ENABLED | PERF_FORMAT_TOTAL_TIME_RUNNING;

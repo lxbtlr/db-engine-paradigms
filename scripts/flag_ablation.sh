@@ -175,6 +175,8 @@
 #   PERF_EVENTS ""       PERF=stat: perf stat -e <list> (comma-separated event
 #                        names) instead of -d; e.g. Cascade Lake turbo licenses
 #                        core_power.lvl0_turbo_license,...,lvl2_turbo_license
+#   PERF_KERNEL 0        1: run_tpch's counters (and GHz) include kernel mode;
+#                        part of the name (_pk)
 #   PERF_GROUP ""        G0..G8, G3a, G3b (+ G1b G2b G4b G5b G6b G8b on
 #                        Cascade Lake / Zen 3): run_tpch counts that group
 #                        (cycles + instr. + the group, scheduled together,
@@ -331,6 +333,9 @@ done
 # run_tpch reads PERF_GROUP from the environment (profile.hpp)
 case "${PERF_GROUP:-}" in ''|G[0-8]|G3a|G3b|G[124568]b) ;; *) echo "PERF_GROUP must be G0..G8, G3a, G3b or G1b, G2b, G4b, G5b, G6b, G8b" >&2; exit 2 ;; esac
 [ -n "${PERF_GROUP:-}" ] && export PERF_GROUP
+# PERF_KERNEL=1: run_tpch's counters include kernel mode (profile.hpp)
+case "${PERF_KERNEL:-0}" in 0|1) ;; *) echo "PERF_KERNEL must be 0 or 1" >&2; exit 2 ;; esac
+[ "${PERF_KERNEL:-0}" = 1 ] && export PERF_KERNEL
 # Every setting that differs from the default is part of the config name
 # (results, build dirs, database), so runs never collide:
 # <config>[_autovec][_x<VW_FLAGS hash>][_e<engine>][_t<threads>][_v<vector size>]
@@ -350,6 +355,7 @@ for n in SIMDhash SIMDjoin SIMDsel SIMDproj; do
   [ -n "${!n:-}" ] && POST_SUFFIX+=_$(echo "$n" | tr '[:upper:]' '[:lower:]')${!n}
 done
 [ -n "${PERF_GROUP:-}" ] && POST_SUFFIX+=_pg$(echo "$PERF_GROUP" | tr '[:upper:]' '[:lower:]')
+[ "${PERF_KERNEL:-0}" = 1 ] && POST_SUFFIX+=_pk
 TN=$([ "$THREADS" = 1 ] || echo 1) # 1: name timing rows _t<N>
 RUN_SUFFIX=$PRE_SUFFIX${TN:+_t${THREADS//,/-}}$POST_SUFFIX
 
