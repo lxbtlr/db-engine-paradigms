@@ -17,6 +17,7 @@ thread_local bool currentBarrier = false;
 WorkerGroup mainGroup(1);
 HierarchicBarrier mainBarrier(1, nullptr);
 GlobalPool defaultPool;
+ThreadPool workerPool;
 Worker mainWorker(&mainGroup, &mainBarrier, defaultPool);
 
 /// Parse a CPU list string like "0-5,24-29" into a set of CPU ids.

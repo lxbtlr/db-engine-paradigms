@@ -5,6 +5,8 @@
 #include "common/runtime/MemoryPool.hpp"
 #include <vector>
 #include <array>
+#include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <iostream>
@@ -231,36 +233,118 @@ class WorkerGroup
    inline void run(std::function<void()> f);
 };
 
+/// Worker threads that outlive a WorkerGroup::run. Pool thread i is created
+/// and pinned to cpuOfThread(i) once (the mapping depends on i alone, so one
+/// pool serves every group size) and parks on a condition variable between
+/// runs. A run then no longer creates, pins and joins its threads: run_tpch
+/// times every rep around the query, which included all three.
+class ThreadPool {
+ public:
+   /// one run at a time; a run that finds the pool busy (a nested or
+   /// concurrent WorkerGroup) spawns its own threads instead
+   std::mutex use;
+
+   /// run job(i) on pool threads 0..n-1, creating missing ones; returns at
+   /// once, wait() blocks until all n have returned
+   void start(size_t n, std::function<void(size_t)> fn) {
+      while (threads.size() < n) {
+         size_t i = threads.size();
+         threads.emplace_back([this, i] { loop(i); });
+      }
+      std::lock_guard<std::mutex> l(m);
+      job = std::move(fn);
+      active = n;
+      pending = n;
+      ++epoch;
+      wake.notify_all();
+   }
+   void wait() {
+      std::unique_lock<std::mutex> l(m);
+      done.wait(l, [this] { return pending == 0; });
+      job = nullptr;
+   }
+   ~ThreadPool() {
+      {
+         std::lock_guard<std::mutex> l(m);
+         stop = true;
+         ++epoch;
+      }
+      wake.notify_all();
+      for (auto& t : threads) t.join();
+   }
+
+ private:
+   std::mutex m;
+   std::condition_variable wake, done;
+   std::function<void(size_t)> job;
+   size_t active = 0, pending = 0;
+   uint64_t epoch = 0;
+   bool stop = false;
+   std::vector<std::thread> threads;
+
+   void loop(size_t i) {
+      pinWorker(i);
+      uint64_t seen = 0;
+      for (;;) {
+         std::function<void(size_t)>* fn;
+         {
+            std::unique_lock<std::mutex> l(m);
+            wake.wait(l, [&] { return epoch != seen; });
+            seen = epoch;
+            if (stop) return;
+            if (i >= active) continue;
+            fn = &job;
+         }
+         (*fn)(i);
+         std::lock_guard<std::mutex> l(m);
+         if (--pending == 0) done.notify_all();
+      }
+   }
+
+ public:
+   /// pin the calling thread as worker i (cpuOfThread)
+   static void pinWorker(size_t i) {
+#ifndef __APPLE__
+      pthread_t currentThread = pthread_self();
+      pthread_setname_np(currentThread,
+                         ("workerPool " + std::to_string(i)).c_str());
+      cpu_set_t cpuset;
+      CPU_ZERO(&cpuset);
+      CPU_SET(cpuOfThread(i), &cpuset);
+      if (pthread_setaffinity_np(currentThread, sizeof(cpu_set_t), &cpuset) !=
+          0) {
+         throw std::runtime_error("Could not pin thread " + std::to_string(i) +
+                                  " to thread " + std::to_string(i));
+      }
+#else
+      compat::unused(i);
+#endif
+   }
+};
+extern ThreadPool workerPool;
+
 inline void WorkerGroup::run(std::function<void()> f) {
    auto barriers = HierarchicBarrier::create(size);
    int64_t group = -1;
-   std::vector<std::thread> pool;
-   pool.reserve(size - 1);
    for (size_t i = 0; i < size - 1; ++i) {
       if (i % HierarchicBarrier::threadsPerBarrier == 0) ++group;
       threads.emplace_back(this, f, barriers[group]);
-      auto worker = &threads.back();
-      worker->worker_id = i;
-      pool.emplace_back([worker, i]() {
-
-#ifndef __APPLE__
-         pthread_t currentThread = pthread_self();
-         pthread_setname_np(currentThread,
-                            ("workerPool " + std::to_string(i)).c_str());
-         cpu_set_t cpuset;
-         CPU_ZERO(&cpuset);
-         CPU_SET(cpuOfThread(i), &cpuset);
-         if (pthread_setaffinity_np(currentThread, sizeof(cpu_set_t),
-                                    &cpuset) != 0) {
-            throw std::runtime_error("Could not pin thread " +
-                                     std::to_string(i) + " to thread " +
-                                     std::to_string(i));
-         }
-#else
-         compat::unused(i);
-#endif
-         worker->start();
-      });
+      threads.back().worker_id = i;
+   }
+   auto job = [this](size_t i) { threads[i].start(); };
+   // the persistent pool when it is free; else (a group run from inside
+   // another) threads of its own, as before the pool
+   std::unique_lock<std::mutex> pooled(workerPool.use, std::try_to_lock);
+   std::vector<std::thread> own;
+   if (pooled.owns_lock()) {
+      if (size > 1) workerPool.start(size - 1, job);
+   } else {
+      own.reserve(size - 1);
+      for (size_t i = 0; i < size - 1; ++i)
+         own.emplace_back([job, i] {
+            ThreadPool::pinWorker(i);
+            job(i);
+         });
    }
    // calling worker temporarily joins this group
    // TODO: generalize joining of other groups with a stack
@@ -286,7 +370,11 @@ inline void WorkerGroup::run(std::function<void()> f) {
    currentBarrier = prevBarrier;
    this_worker->barrier = prevBarrierPtr;
 
-   for (auto& t : pool) t.join();
+   if (pooled.owns_lock()) {
+      if (size > 1) workerPool.wait();
+   } else {
+      for (auto& t : own) t.join();
+   }
 
    HierarchicBarrier::destroy(barriers);
 }
