@@ -320,6 +320,11 @@ struct PerfEvents {
          add("instr.", PERF_TYPE_HARDWARE, PERF_COUNT_HW_INSTRUCTIONS);
          add("br. misses", PERF_TYPE_HARDWARE, PERF_COUNT_HW_BRANCH_MISSES);
       }
+      // reference cycles (Intel fixed counter: TSC rate while unhalted):
+      // cycles / ref-cycles * nominal clock is the clock the threads ran
+      // at, independent of the time base the GHz column divides by
+      if (cpu.rfind("GenuineIntel", 0) == 0)
+         add("ref-cycles", PERF_TYPE_HARDWARE, PERF_COUNT_HW_REF_CPU_CYCLES);
 #endif // __aarch64__
       add("task-clock", PERF_TYPE_SOFTWARE, PERF_COUNT_SW_TASK_CLOCK);
 #endif
