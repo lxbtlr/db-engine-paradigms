@@ -172,6 +172,9 @@
 #   PERF       ""        stat or record: one perf run per config x query after
 #                        the timing; <compiler>_<config>/perf_q<N>.txt
 #                        (PERF_KEEP=1 keeps perf.data)
+#   PERF_EVENTS ""       PERF=stat: perf stat -e <list> (comma-separated event
+#                        names) instead of -d; e.g. Cascade Lake turbo licenses
+#                        core_power.lvl0_turbo_license,...,lvl2_turbo_license
 #   PERF_GROUP ""        G0..G8, G3a, G3b (+ G1b G2b G4b G5b G6b G8b on
 #                        Cascade Lake / Zen 3): run_tpch counts that group
 #                        (cycles + instr. + the group, scheduled together,
@@ -301,6 +304,9 @@ esac
 # perf.data too)
 PERF=${PERF:-}
 case "$PERF" in ''|stat|record) ;; *) echo "PERF must be stat or record" >&2; exit 2 ;; esac
+PERF_EVENTS=${PERF_EVENTS:-}
+[[ $PERF_EVENTS =~ ^([a-z0-9_.:]+(,[a-z0-9_.:]+)*)?$ ]] || { echo "PERF_EVENTS must be a comma list of event names" >&2; exit 2; }
+PERF_STAT_ARGS=(-d); [ -n "$PERF_EVENTS" ] && PERF_STAT_ARGS=(-e "cycles,instructions,$PERF_EVENTS")
 # VW_FLAGS: extra CMake options applied on top of every config, last -D wins
 # ("VW_JOIN_TWOPHASE=ON VW_JOIN_TWOPHASE_CACHE=L2"). Configs are then named
 # <config>_x<hash> after the sorted option list (vw_flags.txt maps it back).
@@ -878,7 +884,7 @@ if [ -n "$PERF" ] && [ -d "$DATA_PATH" ]; then
           run=("$B/$RUNNER" -p "$DATA_PATH" -e "$ENGINE" -q "$q" -r "$REPS" -t "$THREADS" -v "$VECTOR_SIZE" -s "$SETTLE")
           if [ "$PERF" = stat ]; then
             # shellcheck disable=SC2086
-            tlimit $NUMA perf stat -d -o "$D/perf_q$q.txt" -- "${run[@]}" > /dev/null 2> "$D/perf_q$q.err" ||
+            tlimit $NUMA perf stat "${PERF_STAT_ARGS[@]}" -o "$D/perf_q$q.txt" -- "${run[@]}" > /dev/null 2> "$D/perf_q$q.err" ||
               fail "${comp}_${cfg}$RUN_SUFFIX perf stat q$q (see $D/perf_q$q.err)"
           else
             # shellcheck disable=SC2086
