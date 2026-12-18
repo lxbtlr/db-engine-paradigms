@@ -16,8 +16,8 @@
 # Every build uses the same COMPILER / COMPILER_VERSION / TARGET_MACHINE, adds
 # -g (debug info only: GCC and Clang emit the same code with or without it),
 # -DPROF_ITT and libittnotify, so `vtune -start-paused` records only the
-# measured repetitions (include/profile_scope.hpp), and THREAD_PIN_PACKED=ON so
-# multi-threaded runs fill one socket (cpuOfThread, Concurrency.hpp) instead of
+# measured repetitions (include/profile_scope.hpp), and THREAD_PIN_PACKED=ON
+# (PIN_PACKED) so multi-threaded runs fill one socket (cpuOfThread, Concurrency.hpp) instead of
 # spreading worker threads round-robin over all of them.
 #
 # Per run, results/vtune_q1_<host>_<stamp>/<build>_q<query>_e<engine>_t<threads>/:
@@ -71,6 +71,14 @@
 #                                 lib64/libittnotify.a (or lib/, bin/); or set
 #                                 ITT_INC (dir) and ITT_LIB (the .a) directly
 #   VTUNE_UA_OPTS / VTUNE_MEM_OPTS  extra collect options, e.g. "-knob sampling-interval=0.5"
+#   EXTRA_FLAGS ""                CMake options (KEY=VALUE, space-separated) on top of
+#                                 every CONFIGS build (not BASE_REF's), last -D wins,
+#                                 e.g. "NUMA_SHARD=ON LEAN_LOADING=ON HUGE_2MB_MALLOC_HUGE=ON"
+#   PIN_PACKED  ON                THREAD_PIN_PACKED of every build; OFF = spread worker
+#                                 threads round-robin over the NUMA regions
+#                                 A thread count above the node's physical cores (e.g.
+#                                 every core of the machine) runs without numactl: run_tpch
+#                                 pins its workers itself (cpuOfThread), memory is not bound
 #   VTUNE_KEEP  1                 0 = delete r_ua/ r_mem/ after exporting reports
 #   BUILD_ONLY  0                 1 = build (and check pinning), skip all runs
 #   SKIP_BUILD  0                 1 = reuse build_vtune/<host>/ binaries
@@ -114,6 +122,8 @@ VTUNE=${VTUNE:-vtune}
 VTUNE_UA_OPTS=${VTUNE_UA_OPTS:-}
 VTUNE_MEM_OPTS=${VTUNE_MEM_OPTS:-}
 VTUNE_KEEP=${VTUNE_KEEP:-1}
+EXTRA_FLAGS=${EXTRA_FLAGS:-}
+PIN_PACKED=${PIN_PACKED:-ON}
 BUILD_ONLY=${BUILD_ONLY:-0}
 SKIP_BUILD=${SKIP_BUILD:-0}
 DATADIR=${DATADIR:-/tank/alexb/swole/}
@@ -141,6 +151,12 @@ die() { log "$*"; exit 2; }
 [ -n "$TUPLES" ] || die "set TUPLES (lineitem rows) for SF=$SF"
 case "$TUPLES" in *[!0-9]*) die "TUPLES must be a number" ;; esac
 [ -d "/sys/devices/system/cpu/cpu$CPU" ] || die "CPU $CPU does not exist"
+case "$PIN_PACKED" in ON|OFF) ;; *) die "PIN_PACKED must be ON or OFF" ;; esac
+EXTRA_D=()
+for kv in $EXTRA_FLAGS; do
+  [[ $kv =~ ^[A-Z][A-Z0-9_]*=[A-Za-z0-9_.]+$ ]] || die "EXTRA_FLAGS: $kv is not KEY=VALUE"
+  EXTRA_D+=("-D$kv")
+done
 command -v numactl > /dev/null || die "numactl is required (pinning and memory binding)"
 if [ "$BUILD_ONLY" != 1 ]; then
   command -v "$VTUNE" > /dev/null || die "VTune not found (set VTUNE=, or source <oneapi>/vtune/latest/env/vars.sh)"
@@ -178,6 +194,7 @@ NCORES=$(tr ',' '\n' <<< "$NODE_CORES" | grep -c .)
   echo "COMPILER: $COMPILER $COMPILER_VERSION  TARGET_ARCH: $TARGET_ARCH  SF: $SF ($TPCH_PATH, $TUPLES lineitem rows)  VECTOR_SIZE: $VECTOR_SIZE"
   echo "CONFIGS: $CONFIGS"
   echo "THREADS: $THREADS  ANALYSES: $ANALYSES  MEM_THREADS: $MEM_THREADS  MIN_SECONDS: $MIN_SECONDS"
+  echo "PIN_PACKED: $PIN_PACKED  EXTRA_FLAGS: ${EXTRA_FLAGS:-none}"
 } | tee "$OUT/machine.txt"
 p=$(cat /proc/sys/kernel/perf_event_paranoid 2> /dev/null || echo 0)
 [ "$p" -gt 0 ] && log "WARNING: perf_event_paranoid=$p; VTune's uncore (DRAM bandwidth) events need <= 0 or the sampling driver"
@@ -186,7 +203,7 @@ p=$(cat /proc/sys/kernel/perf_event_paranoid 2> /dev/null || echo 0)
 ITT_CXX="-g -DPROF_ITT -I$ITT_INC"
 ITT_LIBS="$ITT_LIB -ldl"
 cmake_common=(-DCMAKE_BUILD_TYPE=Release -DCOMPILER="$COMPILER" -DCOMPILER_VERSION="$COMPILER_VERSION"
-              -DTARGET_MACHINE="$MACHINE" -DTARGET_ARCH="$TARGET_ARCH" -DDATADIR="$DATADIR" -DTHREAD_PIN_PACKED=ON
+              -DTARGET_MACHINE="$MACHINE" -DTARGET_ARCH="$TARGET_ARCH" -DDATADIR="$DATADIR" -DTHREAD_PIN_PACKED="$PIN_PACKED"
               "-DCMAKE_CXX_FLAGS=$ITT_CXX" "-DCMAKE_CXX_STANDARD_LIBRARIES=$ITT_LIBS")
 
 # apply_scope <tree>: give an older checkout the measured-window hook
@@ -228,7 +245,7 @@ build() {
   cp "$B/buildcmds.txt" "$B/topology.txt" "$B/arch.txt" "$D/" 2> /dev/null
   # the effective defines, as flag_ablation.sh records them
   cat "$B/build.ninja" "$B/CMakeFiles/vectorwise.dir/flags.make" 2> /dev/null |
-    grep -o -E -- '-D(VW_[A-Z0-9_]+|HUGE_2MB_MALLOC_HUGE|THREAD_PIN_PACKED|PROF_ITT|NDEBUG)(=[^ ]*)?' | sort -u | tr '\n' ' ' > "$D/defines.txt"
+    grep -o -E -- '-D(VW_[A-Z0-9_]+|HUGE_2MB_MALLOC_HUGE|THREAD_PIN_PACKED|NUMA_SHARD|LEAN_LOADING|PROF_ITT|NDEBUG)(=[^ ]*)?' | sort -u | tr '\n' ' ' > "$D/defines.txt"
   # grep -c, not -q: -q exits early, nm gets SIGPIPE and pipefail fails the check
   [ "$(nm "$B/run_tpch" 2> /dev/null | grep -c __itt_resume)" -gt 0 ] || { fail "$name: run_tpch has no ITT symbols"; return 1; }
   log "$name built: $(cat "$D/defines.txt")"
@@ -252,6 +269,8 @@ pinned_cpus() {
 # placement_ok <build> <threads>: every pinned worker on NODE, one per core
 placement_ok() {
   local topo cpus bad
+  # beyond one node, or spread: no single node to check against
+  { [ "$2" -gt "$NCORES" ] || [ "$PIN_PACKED" != ON ]; } && return 0
   topo=$(cat "$OUT/builds/$1/topology.txt" 2> /dev/null)
   [ -n "$topo" ] || { log "WARNING: $1: topology unknown (SKIP_BUILD?); placement not checked"; return 0; }
   cpus=$(pinned_cpus "$2" "$topo")
@@ -301,7 +320,7 @@ for cfg in $CONFIGS; do
   flags=$(env -i PATH="$PATH" HOME="${HOME:-/tmp}" PRINT_FLAGS="$cfg" ${SEL:+SEL="$SEL"} ${AUTOVEC:+AUTOVEC="$AUTOVEC"} ${HASH_BASE:+HASH_BASE="$HASH_BASE"} \
             bash "$ROOT/scripts/flag_ablation.sh") || { fail "unknown config $cfg"; continue; }
   # shellcheck disable=SC2086
-  build "$cfg" "$ROOT" $flags && BUILDS+=("$cfg")
+  build "$cfg" "$ROOT" $flags "${EXTRA_D[@]}" && BUILDS+=("$cfg")
 done
 [ "${#BUILDS[@]}" -gt 0 ] || die "nothing built"
 # every build must have compiled for the same target
@@ -318,9 +337,12 @@ for q in $QUERIES; do
   case "$q" in *[!0-9]*|0) die "QUERIES entries must be query numbers" ;; esac
 done
 nthreads() { [ "$1" = all ] && echo "$NCORES" || echo "$1"; }
-pin_for() { # 1 thread: that CPU and its memory; more: the node's cores and memory
+pin_for() { # 1 thread: that CPU and its memory; up to the node's cores: the node's
+  # cores and memory; more: none (run_tpch pins its workers, memory unbound)
   if [ "$1" = 1 ]; then echo "numactl --physcpubind=$CPU --membind=$NODE"
-  else echo "numactl --physcpubind=$NODE_CORES --membind=$NODE"; fi
+  elif [ "$1" -le "$NCORES" ] && [ "$PIN_PACKED" = ON ]; then
+    echo "numactl --physcpubind=$NODE_CORES --membind=$NODE"
+  fi
 }
 # median_of <timing.csv> <query>: the median ms of run_tpch's q<query> row
 median_of() { awk -F, -v q="q$2 " '{ n = $1; gsub(/^ +| +$/, "", n) } index(n, q) == 1 { v = $2; gsub(/ /, "", v); print v; exit }' "$1"; }
