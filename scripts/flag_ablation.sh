@@ -316,8 +316,8 @@ VW_FLAGS=${VW_FLAGS:-}
 VW_FLAGS_D= VW_FLAGS_HASH=
 if [ -n "$VW_FLAGS" ]; then
   for kv in $VW_FLAGS; do
-    [[ $kv =~ ^(VW_[A-Z0-9_]+|HUGE_2MB_MALLOC_HUGE|THREAD_PIN_PACKED|NUMA_SHARD|NUMA_ALLOC|NUMA_DEBUG|LEAN_LOADING)=[A-Za-z0-9_.]+$ ]] ||
-      { echo "VW_FLAGS: $kv is not OPTION=VALUE with a VW_, HUGE_2MB_MALLOC_HUGE, THREAD_PIN_PACKED or NUMA option" >&2; exit 2; }
+    [[ $kv =~ ^(VW_[A-Z0-9_]+|HUGE_2MB_MALLOC_HUGE|THREAD_PIN_PACKED|NUMA_SHARD|NUMA_ALLOC|NUMA_DEBUG|LEAN_LOADING|NUM_REGIONS|CPU_LAYOUT_CONTIGUOUS)=[A-Za-z0-9_.]+$ ]] ||
+      { echo "VW_FLAGS: $kv is not OPTION=VALUE with a VW_, HUGE_2MB_MALLOC_HUGE, THREAD_PIN_PACKED, NUMA or topology option" >&2; exit 2; }
   done
   [ -n "$(tr ' ' '\n' <<< "$VW_FLAGS" | grep . | cut -d= -f1 | sort | uniq -d)" ] &&
     { echo "VW_FLAGS sets an option twice" >&2; exit 2; }
