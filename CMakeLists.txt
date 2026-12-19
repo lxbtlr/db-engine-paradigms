@@ -88,10 +88,12 @@ elseif(TARGET_MACHINE STREQUAL "roquefort")
   # 1-socket AMD EPYC 7443P (Zen3), 24 cores, 2-way SMT, 1 NUMA node, 4 CCDs
   # L3 domains (CCDs): 0={0-5,24-29} 1={6-11,30-35} 2={12-17,36-41} 3={18-23,42-47}
   # Primaries-first SMT, contiguous cores per CCD.
+  # One region by default (its results so far); CCD-aware runs pass
+  # -DNUM_REGIONS=4 -DCPU_LAYOUT_CONTIGUOUS=ON, so NUM_REGIONS stays the
+  # cache value here (0 = auto: SOCKETS_COUNT, below)
   set(SOCKETS_COUNT 1)
   set(CORES_PER_SOCKET 24)
   set(SMT_PER_CORE 2)
-  set(NUM_REGIONS 1)
   set(PRESET_TARGET_ARCH "native")
 elseif(TARGET_MACHINE STREQUAL "manchego")
   # 2-socket Intel Xeon Silver 4509Y (Sapphire Rapids), 8 cores/socket,
